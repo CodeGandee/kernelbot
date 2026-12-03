@@ -60,6 +60,17 @@ def get_gpu_by_name(name: str) -> GPU:
     return _GPU_LOOKUP.get(name, None)
 
 
+def register_gpu(name: str, *, value: str, runner: str, arch: str | None) -> GPU:
+    """Register a trusted deployment's GPU target without changing built-in runners."""
+    key = name.lower()
+    proposed = GPU(name=name, value=value, runner=runner)
+    if key in _GPU_LOOKUP and _GPU_LOOKUP[key] != proposed:
+        raise ValueError(f"GPU target {name!r} already has another registration")
+    _GPU_LOOKUP[key] = proposed
+    GPU_TO_SM[name] = arch
+    return proposed
+
+
 class ExitCode(IntEnum):
     """
     Exit codes for our runners. These are just the codes actively return,

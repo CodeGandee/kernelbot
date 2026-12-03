@@ -3,7 +3,7 @@ import dataclasses
 import datetime
 import math
 import typing
-from typing import Optional, Union
+from typing import Callable, Optional, Union
 
 from better_profanity import profanity
 
@@ -33,6 +33,7 @@ class SubmissionRequest:
     leaderboard: Optional[str]
     identity_type: Optional[str] = None
     profile_options: dict | None = None
+    context: dict | None = None
 
 
 @dataclasses.dataclass
@@ -121,13 +122,15 @@ def prepare_submission(  # noqa: C901
         except (ValueError, TypeError) as error:
             raise KernelBotError(str(error)) from error
 
-    return ProcessedSubmissionRequest(
+    result = ProcessedSubmissionRequest(
         **dataclasses.asdict(req),
         task=leaderboard["task"],
         secret_seed=leaderboard["secret_seed"],
         task_gpus=task_gpus,
         mode_category=mode_category,
     )
+    backend.check_submission_admission(result, mode, phase="prepare")
+    return result
 
 
 def check_deadline(leaderboard: LeaderboardItem):
@@ -213,7 +216,17 @@ def _get_popcorn_directives(submission: str) -> dict:  # noqa: C901
     return popcorn_info
 
 
-def compute_score(result: FullResult, task: LeaderboardTask, submission_id: int) -> float:
+def compute_score(
+    result: FullResult, task: LeaderboardTask, submission_id: int,
+    score_provider: Callable[[FullResult, LeaderboardTask], float] | None = None,
+) -> float:
+    if task.score_provider is not None:
+        if score_provider is None:
+            raise KernelBotError(f"Score provider {task.score_provider!r} is not registered")
+        score = float(score_provider(result, task))
+        if not math.isfinite(score):
+            raise KernelBotError("Score provider returned a non-finite score")
+        return score
     num_benchmarks = int(result.runs["leaderboard"].run.result["benchmark-count"])
     if task.ranking_by == RankCriterion.LAST:
         if num_benchmarks != 1:

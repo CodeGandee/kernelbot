@@ -77,7 +77,7 @@ async def test_enqueue_and_run_job(mock_backend):
     async def fake_submit_full(req, mode, reporter, sub_id, skip_precheck=False):
         submit_calls.append((sub_id, skip_precheck))
         await asyncio.sleep(0.01)  # simulate a long-running job
-        return None, None
+        return None, [_full_result("test")]
 
     mock_backend.submit_full = fake_submit_full
 
@@ -130,7 +130,7 @@ async def test_accepted_job_survives_request_task_cancellation(mock_backend):
         except asyncio.CancelledError:
             backend_cancelled = True
             raise
-        return None, None
+        return None, [_full_result("test")]
 
     mock_backend.submit_full = fake_submit_full
     manager = BackgroundSubmissionManager(
@@ -314,7 +314,7 @@ async def test_scale_up_and_down(mock_backend):
 
     async def fake_submit_full(req, mode, reporter, sub_id, skip_precheck=False):
         await asyncio.sleep(0.05)
-        return None, None
+        return None, [_full_result("test")]
 
     mock_backend.submit_full = fake_submit_full
 
@@ -350,7 +350,7 @@ async def test_enqueue_prunes_dead_workers_before_autoscaling(mock_backend):
     db_context.update_heartbeat_if_active = mock.Mock()
 
     async def fake_submit_full(req, mode, reporter, sub_id, skip_precheck=False):
-        return None, None
+        return None, [_full_result("test")]
 
     mock_backend.submit_full = fake_submit_full
 

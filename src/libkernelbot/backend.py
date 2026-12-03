@@ -47,6 +47,20 @@ class KernelBackend:
 
         self.accepts_jobs = True
         self.launcher_map = {}
+        self.score_providers = {}
+        self.admission_hook = None
+
+    def register_score_provider(self, name, provider):
+        """Register a trusted callable that extracts a task's official metric."""
+        if name in self.score_providers:
+            raise ValueError(f"Score provider {name!r} is already registered")
+        self.score_providers[name] = provider
+
+    def check_submission_admission(self, request, mode, *, phase):
+        """Apply deployment admission on prepare, enqueue, and execution paths."""
+        hook = getattr(self, "admission_hook", None)
+        if hook is not None:
+            hook(request, mode, phase=phase)
 
     def register_launcher(self, launcher: Launcher):
         for gpu in launcher.gpus:
@@ -89,6 +103,7 @@ class KernelBackend:
         pre_sub_id is used to pass the submission id which is created beforehand.
         skip_precheck skips the KernelGuard pre-check (use when the caller already ran it).
         """
+        self.check_submission_admission(req, mode, phase="execute")
         if pre_sub_id is not None:
             sub_id = pre_sub_id
         else:
@@ -140,6 +155,7 @@ class KernelBackend:
                         {"profile_options": req.profile_options}
                         if req.profile_options is not None else {}
                     ),
+                    submission_context=req.context,
                 )
                 for gpu in selected_gpus
             ]
@@ -155,6 +171,7 @@ class KernelBackend:
                         req.task,
                         SubmissionMode.PRIVATE,
                         req.secret_seed,
+                        submission_context=req.context,
                     )
                     for gpu in selected_gpus
                 ]
@@ -179,6 +196,7 @@ class KernelBackend:
         mode: SubmissionMode,
         seed: Optional[int],
         profile_options: dict | None = None,
+        submission_context: dict | None = None,
     ) -> Optional[FullResult]:
         """
         Function invoked by `leaderboard_cog` to handle a leaderboard run.
@@ -199,6 +217,7 @@ class KernelBackend:
             mode=mode,
             submission_id=submission_id,
             **({"profile_options": profile_options} if profile_options is not None else {}),
+            submission_context=submission_context,
         )
 
         if result.success:
@@ -208,7 +227,8 @@ class KernelBackend:
                 and result.runs["leaderboard"].run.success
                 and result.runs["leaderboard"].run.passed
             ):
-                score = compute_score(result, task, submission_id)
+                provider = getattr(self, "score_providers", {}).get(task.score_provider)
+                score = compute_score(result, task, submission_id, score_provider=provider)
 
             # verifyruns uses a fake submission id of -1
             if submission_id != -1:
@@ -239,6 +259,7 @@ class KernelBackend:
         mode: SubmissionMode,
         submission_id: int = -1,
         profile_options: dict | None = None,
+        submission_context: dict | None = None,
     ) -> Optional[FullResult]:
         """
         Generic function to handle code submissions.
@@ -259,6 +280,9 @@ class KernelBackend:
 
         if profile_options is not None:
             config["profile_options"] = profile_options
+        if submission_context is not None:
+            config["submission_context"] = copy.deepcopy(submission_context)
+        config["submission_id"] = submission_id
 
         logger.info("submitting task to runner %s", launcher.name)
 

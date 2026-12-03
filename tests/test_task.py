@@ -157,6 +157,7 @@ def test_build_task_config_python(leaderboard_task):
         "ranked_timeout": 180,
         "ranking_by": "geom",
         "seed": None,
+        "extension_data": {},
     }
 
     assert result == expected
@@ -211,11 +212,25 @@ def test_build_task_config_cuda():
         "ranked_timeout": 180,
         "ranking_by": "geom",
         "seed": None,
+        "extension_data": {},
         "compile_flags": [],
         "defines": {"DEBUG": "1"},
     }
 
     assert result == expected
+
+
+def test_extension_data_is_isolated_from_launcher_mutation(leaderboard_task):
+    """Launcher configuration cannot mutate the persisted task extension data."""
+    leaderboard_task.extension_data = {"adapter": {"workloads": ["first"]}}
+    config = build_task_config(
+        task=leaderboard_task,
+        submission_content="pass",
+        arch="sm_80",
+        mode=SubmissionMode.TEST,
+    )
+    config["extension_data"]["adapter"]["workloads"].append("second")
+    assert leaderboard_task.extension_data == {"adapter": {"workloads": ["first"]}}
 
 
 def test_make_task_definition_accepts_mojo_template(task_directory):

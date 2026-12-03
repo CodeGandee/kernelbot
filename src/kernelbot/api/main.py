@@ -625,6 +625,7 @@ async def enqueue_background_job(
     backend: KernelBackend,
     manager: BackgroundSubmissionManager,
 ):
+    backend.check_submission_admission(req, mode, phase="enqueue")
     # pre-create the submission for api returns
     with backend.db as db:
         sub_id = db.create_submission(
@@ -1226,6 +1227,21 @@ async def get_user_submission(
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error fetching submission: {e}") from e
+
+
+@app.get("/leaderboards/{leaderboard_name}/sources/{submission_id}")
+async def get_ranked_source(
+    leaderboard_name: str,
+    submission_id: int,
+    user_info: Annotated[dict, Depends(validate_user_header)],
+    db_context=Depends(get_db),
+) -> dict:
+    """Retrieve eligible scored source through explicit board-member sharing."""
+    try:
+        with db_context as db:
+            return db.get_ranked_source(leaderboard_name, submission_id, str(user_info["user_id"]))
+    except KernelBotError as error:
+        raise HTTPException(status_code=error.http_code, detail=str(error)) from error
 
 
 @app.delete("/user/submissions/{submission_id}")

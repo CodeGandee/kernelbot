@@ -1115,6 +1115,8 @@ class LeaderboardDB:
         limit: int = None,
         offset: int = 0,
     ) -> list["LeaderboardRankedEntry"]:
+        task = self.get_leaderboard(leaderboard_name)["task"]
+        direction = "DESC" if task.score_direction == "higher" else "ASC"
         # separate cases, for personal we want all submissions, for general we want best per user
         if user_id:
             # Query all if user_id (means called from show-personal)
@@ -1225,6 +1227,9 @@ class LeaderboardDB:
                 """
             args = (leaderboard_name, gpu_name, limit, offset)
 
+        # Direction comes from the validated task enum, never from request SQL.
+        query = query.replace("r.score ASC", f"r.score {direction}")
+        query = query.replace("bs.score ASC", f"bs.score {direction}")
         self.cursor.execute(query, args)
 
         result = [
@@ -1253,6 +1258,38 @@ class LeaderboardDB:
                     f"Invalid GPU type '{gpu_name}' for leaderboard '{leaderboard_name}'"
                 )
         return result
+
+    def get_ranked_source(self, leaderboard_name: str, submission_id: int, user_id: str) -> dict:
+        """Return immutable ranked source only to an authorized board member.
+
+        The existing owner-only submission endpoint is unaffected. A board must
+        explicitly opt in before members may inspect another author's source.
+        """
+        board = self.get_leaderboard(leaderboard_name)
+        submission = self.get_submission_by_id(submission_id)
+        if submission is None or submission["leaderboard_name"] != leaderboard_name:
+            raise KernelBotError("Submission not found", code=404)
+        owner = str(submission["user_id"]) == str(user_id)
+        if not self.check_leaderboard_access(leaderboard_name, str(user_id)):
+            raise KernelBotError("Board membership is required", code=403)
+        if not owner and board["task"].source_visibility != "members":
+            raise KernelBotError("Source sharing is disabled", code=403)
+        ranked = any(
+            entry["submission_id"] == submission_id
+            for gpu in self.get_leaderboard_gpu_types(leaderboard_name)
+            for entry in self.get_leaderboard_submissions(
+                leaderboard_name, gpu, user_id=str(submission["user_id"])
+            )
+        )
+        if not ranked:
+            raise KernelBotError("Only ranked submissions may be shared", code=403)
+        return {
+            "submission_id": submission_id,
+            "leaderboard_name": leaderboard_name,
+            "user_id": submission["user_id"],
+            "file_name": submission["file_name"],
+            "code": submission["code"],
+        }
 
     def generate_stats(self, last_day: bool, leaderboard_name: Optional[str] = None):
         try:

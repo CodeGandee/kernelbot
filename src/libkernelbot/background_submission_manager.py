@@ -61,7 +61,7 @@ def _run_passed(result: FullResult | None, mode: str) -> bool:
 
 
 def _all_recorded_runs_passed(result: FullResult | None) -> bool:
-    if result is None or not result.success:
+    if result is None or not result.success or not result.runs:
         return False
 
     for eval_result in result.runs.values():
@@ -76,7 +76,9 @@ def _ranked_completion_status(
     results: Sequence[FullResult] | None,
 ) -> tuple[str, str | None]:
     if mode != SubmissionMode.LEADERBOARD:
-        return "succeeded", None
+        if results and all(_all_recorded_runs_passed(result) for result in results):
+            return "succeeded", None
+        return "failed", "execution did not complete all requested runs successfully"
 
     result_list = list(results or [])
     gpu_names = list(gpus or [])

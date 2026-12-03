@@ -1,0 +1,11 @@
+# Trusted Deployment Extensions
+
+Deployments can register additional GPU targets with `register_gpu(name, value=..., runner=..., arch=...)` and provide a `Launcher` through `KernelBackend.register_launcher`. Registration happens during trusted service startup. A submission selects an already registered target; it cannot supply an executable launcher.
+
+`LeaderboardTask.score_provider` names a trusted callable registered through `KernelBackend.register_score_provider`. The callable receives the native `FullResult` and task and returns a finite score. `score_direction` is `lower` or `higher`, and native leaderboard queries order accordingly. `score_unit` records the metric unit. Without a provider, the existing latency-based ranking criteria remain unchanged. `extension_data` carries deployment-owned task metadata into the launcher.
+
+`KernelBackend.admission_hook` can enforce additional deployment prerequisites. It receives the submission request, mode, and a `phase` of `prepare`, `enqueue`, or `execute`. Rejecting a request raises an error before the corresponding operation. The hook must distinguish an already accepted job from a new request when allowing bounded queue draining after a deadline. `SubmissionRequest.context` carries trusted admission metadata to the launcher; HTTP clients cannot directly inject that field through ordinary upload routes.
+
+Boards default to owner-only source access. A board whose task explicitly selects `source_visibility="members"` may expose an eligible ranked source through `GET /leaderboards/{leaderboard_name}/sources/{submission_id}`. The caller must be a board member and the submission must have valid public and secret ranked runs. The existing `/user/submissions/{id}` endpoint retains its owner-only contract. Candidate source, job status, run records, and leaderboard scores continue to be owned by the native PostgreSQL model and submission lifecycle.
+
+The RSI campaign supplies its workload conversion, SOL metric, immutable Git bundle checks, GPU leases, deadlines, and experiment-specific APIs outside this repository. Its custom HTTP surface invokes the same native background manager and database methods; it does not insert its own ranking rows.

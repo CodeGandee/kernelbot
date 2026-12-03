@@ -73,8 +73,17 @@ class LeaderboardTask:
     seed: Optional[int] = None
     multi_gpu: bool = False
     validation: Optional[ApplicationValidation] = None
+    score_provider: Optional[str] = None
+    score_direction: str = "lower"
+    score_unit: str = "seconds"
+    source_visibility: str = "owner"
+    extension_data: dict = dataclasses.field(default_factory=dict)
 
     def __post_init__(self):
+        if self.score_direction not in {"lower", "higher"}:
+            raise ValueError("score_direction must be lower or higher")
+        if self.source_visibility not in {"owner", "members"}:
+            raise ValueError("source_visibility must be owner or members")
         if self.lang == Language.Python and not isinstance(self.config, PythonTaskData):
             raise TypeError("Python language requires PythonTaskData config")
         if self.lang == Language.CUDA and not isinstance(self.config, CudaTaskData):
@@ -211,6 +220,7 @@ def build_task_config(
         "ranking_by": task.ranking_by.value,
         "seed": task.seed,
         "multi_gpu": task.multi_gpu,
+        "extension_data": copy.deepcopy(task.extension_data),
     }
 
     if task.lang == Language.Python:

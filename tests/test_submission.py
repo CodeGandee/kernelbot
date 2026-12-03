@@ -335,6 +335,7 @@ def test_prepare_submission_checks(mock_backend):
 
 def test_compute_score():
     mock_task = mock.Mock()
+    mock_task.score_provider = None
     mock_result = mock.Mock()
 
     # Test LAST ranking with single benchmark
