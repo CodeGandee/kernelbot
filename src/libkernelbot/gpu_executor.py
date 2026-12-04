@@ -387,11 +387,21 @@ def _supervise(root: Path, lease_fd: int) -> None:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         record["finished_at"] = time.time()
         record["gpu_seconds"] = record["finished_at"] - record["acquired_at"]
-        if (root / "cancel").exists():
-            record.pop("results", None)
-            record["state"] = "cancelled"
         with _locked(root / "protocol.lock"):
-            _write(root / "status.json", record)
+            if (root / "cancel").exists():
+                record.pop("results", None)
+                record["state"] = "cancelled"
+            try:
+                _write(root / "status.json", record)
+            except (TypeError, ValueError) as exc:
+                # An evaluator may emit non-finite timings or unsupported metadata.
+                # Publish a recoverable failure and still release the cleaned device.
+                record.pop("results", None)
+                record.pop("clock_evidence", None)
+                if record["state"] == "completed":
+                    record["state"] = "failed"
+                record["error"] = f"Invalid native evaluator receipt: {exc}"
+                _write(root / "status.json", record)
             if cleanup_known:
                 marker.unlink()
             else:

@@ -49,7 +49,7 @@ def evaluate_fixture(directory, phase, placement):
         "",
         "",
         0,
-        0.01,
+        float("nan") if phase.get("invalid_timing") else 0.01,
         {"campaign": {"clock_evidence": {"observed_mhz": [1500], "before": {"pids": [665]}}}},
     )
     return FullResult(
@@ -187,6 +187,18 @@ def test_active_cancellation_and_reuse(make_executor):
     rpc(executor, "claim", request=request_for("one", hold=True))
     rpc(executor, "cancel")
     assert terminal(executor)["state"] == "cancelled"
+    assert rpc(executor, "claim", "retry", request_for("one"))["state"] == "running"
+    assert terminal(executor, "retry")["state"] == "completed"
+
+
+def test_unserializable_native_result_releases_device(make_executor):
+    executor = make_executor()
+    request = request_for("one")
+    request["passes"][1]["invalid_timing"] = True
+    rpc(executor, "claim", request=request)
+    receipt = terminal(executor)
+    assert receipt["state"] == "failed" and "results" not in receipt
+    assert "Invalid native evaluator receipt" in receipt["error"]
     assert rpc(executor, "claim", "retry", request_for("one"))["state"] == "running"
     assert terminal(executor, "retry")["state"] == "completed"
 
