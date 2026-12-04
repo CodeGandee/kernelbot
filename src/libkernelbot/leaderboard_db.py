@@ -329,6 +329,8 @@ class LeaderboardDB:
         time: datetime.datetime,
         user_name: str = None,
         mode_category: str = None,
+        *,
+        commit: bool = True,
     ) -> Optional[int]:
         try:
             if time.tzinfo is None:
@@ -415,7 +417,8 @@ class LeaderboardDB:
             )
             submission_id = self.cursor.fetchone()[0]
             assert submission_id is not None
-            self.connection.commit()
+            if commit:
+                self.connection.commit()
             return submission_id
         except KernelBotError:
             self.connection.rollback()
@@ -530,6 +533,8 @@ class LeaderboardDB:
         status: str | None = None,
         error: str | None = None,
         last_heartbeat: datetime.datetime | None = None,
+        *,
+        commit: bool = True,
     ) -> int:
         try:
             self.cursor.execute(
@@ -548,7 +553,8 @@ class LeaderboardDB:
                 (sub_id, status, error, last_heartbeat),
             )
             job_id = self.cursor.fetchone()[0]
-            self.connection.commit()
+            if commit:
+                self.connection.commit()
             return int(job_id)
         except psycopg2.Error as e:
             self.connection.rollback()
@@ -567,6 +573,8 @@ class LeaderboardDB:
         compilation: Optional[CompileResult],
         result: RunResult,
         system: SystemInfo,
+        *,
+        commit: bool = True,
     ):
         try:
             if compilation is not None:
@@ -616,7 +624,8 @@ class LeaderboardDB:
                     json.dumps(dataclasses.asdict(system)),
                 ),
             )
-            self.connection.commit()
+            if commit:
+                self.connection.commit()
         except psycopg2.Error as e:
             logger.exception(
                 "Error during adding %s run on %s for submission '%s'",
@@ -1669,15 +1678,24 @@ class LeaderboardDB:
             )
             raise KernelBotError("Error fetching leaderboard submissions") from e
 
+    def get_scheduled_submission_id(self, scope: str, operation_id: str) -> Optional[int]:
+        self.cursor.execute(
+            "SELECT submission_id FROM leaderboard.gpu_job WHERE scope=%s AND operation_id=%s",
+            (scope, operation_id),
+        )
+        row = self.cursor.fetchone()
+        return row[0] if row else None
+
     def get_submission_by_id(self, submission_id: int) -> Optional["SubmissionItem"]:
         query = """
                 SELECT s.leaderboard_id, lb.name, s.file_name, s.user_id,
                        s.submission_time, s.done, c.code,
-                       js.status, js.error, js.last_heartbeat
+                       js.status, js.error, js.last_heartbeat, to_jsonb(placement)
                 FROM leaderboard.submission s
                 JOIN leaderboard.code_files c ON s.code_id = c.id
                 JOIN leaderboard.leaderboard lb ON s.leaderboard_id = lb.id
                 LEFT JOIN leaderboard.submission_job_status js ON js.submission_id = s.id
+                LEFT JOIN leaderboard.gpu_submission_placement placement ON placement.submission_id = s.id
                 WHERE s.id = %s
                 """
         self.cursor.execute(query, (submission_id,))
@@ -1725,6 +1743,7 @@ class LeaderboardDB:
             job_status=submission[7],
             job_error=submission[8],
             job_last_heartbeat=submission[9],
+            scheduling=submission[10],
         )
 
     def get_leaderboard_submission_count(

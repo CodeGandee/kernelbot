@@ -60,6 +60,7 @@ class SubmissionItem(TypedDict):
     done: bool
     code: str
     runs: List[RunItem]
+    scheduling: NotRequired[Optional[dict]]
     job_status: NotRequired[Optional[str]]
     job_error: NotRequired[Optional[str]]
     job_last_heartbeat: NotRequired[Optional[datetime.datetime]]

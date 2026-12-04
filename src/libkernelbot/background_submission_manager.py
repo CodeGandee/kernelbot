@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from libkernelbot.backend import KernelBackend
 from libkernelbot.consts import SubmissionMode
+from libkernelbot.gpu_scheduler import DurableGpuScheduler, ScheduledLauncher
 from libkernelbot.kernelguard import KernelGuardRejected
 from libkernelbot.report import MultiProgressReporter, RunProgressReporter, RunResultReport
 from libkernelbot.run_eval import FullResult
@@ -145,8 +146,13 @@ class BackgroundSubmissionManager:
         min_workers: int = 2,
         max_workers: int = 24,
         idle_seconds: int = 120,
+        *,
+        scheduler: ScheduledLauncher | None = None,
+        scheduler_scope: str = "default",
     ):
         self.backend = backend
+        launcher = scheduler or vars(backend).get("shared_gpu_launcher")
+        self.gpu_scheduler = DurableGpuScheduler(backend, launcher, scheduler_scope) if launcher else None
         self.queue: asyncio.Queue[JobItem] = asyncio.Queue()
         self._workers: list[asyncio.Task] = []  # workers currently running
         self._live_tasks: set[
@@ -189,6 +195,8 @@ class BackgroundSubmissionManager:
         logger.info("[Background Job] starting background submission manager")
         async with self._state_lock:
             self._accepting = True
+            if self.gpu_scheduler:
+                await self.gpu_scheduler.start()
             self._prune_finished_workers_locked()
             need = max(0, self.min_workers - len(self._workers))
         for _ in range(need):
@@ -202,6 +210,8 @@ class BackgroundSubmissionManager:
         )
         async with self._state_lock:
             self._accepting = False
+            if self.gpu_scheduler:
+                await self.gpu_scheduler.stop()
             workers = list(self._workers)
             self._workers.clear()
         for t in workers:

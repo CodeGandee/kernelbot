@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, StrictStr
 from kernelbot.env import env
 from libkernelbot.application_validation import ApplicationValidationService
 from libkernelbot.backend import KernelBackend
+from libkernelbot.gpu_scheduler import DurableGpuScheduler
 from libkernelbot.background_submission_manager import BackgroundSubmissionManager
 from libkernelbot.consts import SubmissionMode, get_gpu_by_name
 from libkernelbot.db_types import IdentityType
@@ -626,6 +627,14 @@ async def enqueue_background_job(
     manager: BackgroundSubmissionManager,
 ):
     backend.check_submission_admission(req, mode, phase="enqueue")
+    scheduler = getattr(manager, "gpu_scheduler", None)
+    if isinstance(scheduler, DurableGpuScheduler):
+        if not manager._accepting:
+            raise HTTPException(503, "Submission manager is stopping")
+        sub_id, job_id, scheduled = scheduler.accept(req, mode)
+        if not scheduled:
+            await manager.enqueue(req, mode, sub_id)
+        return sub_id, job_id
     # pre-create the submission for api returns
     with backend.db as db:
         sub_id = db.create_submission(
@@ -931,6 +940,15 @@ async def admin_stats(
     return {"status": "ok", "stats": stats}
 
 
+@app.post("/admin/submissions/{submission_id}/cancel")
+async def cancel_scheduled_submission(submission_id: int, _: Annotated[None, Depends(require_admin)]) -> dict:
+    """Request cancellation, including a job that is waiting for a device."""
+    scheduler = getattr(background_submission_manager, "gpu_scheduler", None)
+    if not isinstance(scheduler, DurableGpuScheduler) or not scheduler.cancel_submission(submission_id):
+        raise HTTPException(status_code=409, detail="Submission has no active scheduled job")
+    return {"submission_id": submission_id, "cancel_requested": True}
+
+
 @app.get("/admin/submissions/{submission_id}")
 async def admin_get_submission(
     submission_id: int,
@@ -1220,6 +1238,7 @@ async def get_user_submission(
                     "status": submission.get("job_status"),
                     "error": submission.get("job_error"),
                     "last_heartbeat": submission.get("job_last_heartbeat"),
+                    **({"scheduling": submission["scheduling"]} if submission.get("scheduling") else {}),
                 },
                 "runner_queue": runner_queue,
             }

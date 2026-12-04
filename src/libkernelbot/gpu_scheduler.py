@@ -1,0 +1,414 @@
+"""Durable coordination of submissions dispatched to shared GPU executors."""
+
+import asyncio
+import contextlib
+import datetime as dt
+import logging
+import math
+import time
+import uuid
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from psycopg2.extras import Json, RealDictCursor
+
+from libkernelbot.consts import SubmissionMode
+from libkernelbot.kernelguard import enforce_submission_precheck, should_precheck_submission
+from libkernelbot.leaderboard_db import LeaderboardDB
+from libkernelbot.run_eval import FullResult
+from libkernelbot.submission import ProcessedSubmissionRequest, compute_score
+from libkernelbot.task import LeaderboardTask
+from libkernelbot.utils import KernelBotError
+
+logger = logging.getLogger(__name__)
+
+
+class ScheduledLauncher(Protocol):
+    """Transport between the native scheduler and a trusted executor."""
+
+    def prepare(
+        self, req: ProcessedSubmissionRequest, mode: SubmissionMode, sub_id: int
+    ) -> dict | None: ...
+    async def claim(self, host: str, attempt_id: str, request: dict) -> dict: ...
+    async def status(self, host: str, attempt_id: str) -> dict: ...
+    async def cancel(self, host: str, attempt_id: str) -> dict: ...
+    def results(self, receipt: dict) -> list[FullResult]: ...
+
+
+@dataclass
+class Dispatch:
+    """A committed coordinator action. Network I/O starts after the transaction."""
+
+    submission_id: int
+    host: str
+    attempt_id: str
+    action: str
+    request: dict
+
+
+class DurableGpuScheduler:
+    """Dispatch frozen submissions, reconcile host-owned work and finalize native runs."""
+
+    def __init__(
+        self, backend: Any, launcher: ScheduledLauncher, scope: str, interval: float = 1.0
+    ):
+        self.backend = backend
+        self.db = LeaderboardDB(backend.db.url, backend.db.ssl_mode)
+        self.launcher = launcher
+        self.scope = scope
+        self.interval = interval
+        self._service: asyncio.Task | None = None
+
+    async def start(self) -> None:
+        if self._service is None:
+            self._service = asyncio.create_task(self._serve(), name="gpu-scheduler")
+
+    async def stop(self) -> None:
+        if self._service:
+            self._service.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._service
+            self._service = None
+
+    def accept(
+        self, req: ProcessedSubmissionRequest, mode: SubmissionMode
+    ) -> tuple[int, int, bool]:
+        """Create a native submission and persist all scheduled inputs in one transaction."""
+        op = (req.context or {}).get("operation_id")
+        now = dt.datetime.now(dt.timezone.utc)
+        with self.db as db:
+            if op:
+                db.cursor.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(%s),hashtext(%s))", (self.scope, op)
+                )
+                db.cursor.execute(
+                    """
+                    SELECT j.submission_id,js.id,s.user_id,l.name,c.code,j.mode
+                    FROM leaderboard.gpu_job j
+                    JOIN leaderboard.submission_job_status js USING(submission_id)
+                    JOIN leaderboard.submission s ON s.id=j.submission_id
+                    JOIN leaderboard.leaderboard l ON l.id=s.leaderboard_id
+                    JOIN leaderboard.code_files c ON c.id=s.code_id
+                    WHERE j.scope=%s AND j.operation_id=%s""",
+                    (self.scope, op),
+                )
+                previous = db.cursor.fetchone()
+                if previous:
+                    if (previous[2], previous[3], bytes(previous[4]), previous[5]) != (
+                        str(req.user_id),
+                        req.leaderboard,
+                        req.code.encode(),
+                        mode.value,
+                    ):
+                        raise KernelBotError(
+                            "Operation already accepted with different inputs", code=409
+                        )
+                    return previous[0], previous[1], True
+            sub_id = db.create_submission(
+                leaderboard=req.leaderboard,
+                file_name=req.file_name,
+                code=req.code,
+                user_id=req.user_id,
+                time=now,
+                user_name=req.user_name,
+                mode_category=req.mode_category,
+                commit=False,
+            )
+            request = self.launcher.prepare(req, mode, sub_id)
+            state = "initial"
+            if request is not None:
+                hosts = request.get("hosts")
+                if (
+                    not isinstance(hosts, list)
+                    or not hosts
+                    or not all(isinstance(h, str) and h for h in hosts)
+                ):
+                    raise ValueError("No eligible executor configured")
+                if len(req.gpus or []) != 1:
+                    raise ValueError("Scheduled requests require one logical GPU type")
+                deadline = float(request["queue_deadline"])
+                if not math.isfinite(deadline) or deadline <= time.time():
+                    raise KernelBotError("Queue deadline has expired", code=409)
+                if should_precheck_submission(mode):
+                    enforce_submission_precheck(req.code, req.file_name)
+                self.backend.check_submission_admission(req, mode, phase="execute")
+                state = "waiting_for_gpu"
+                db.cursor.execute(
+                    """
+                    INSERT INTO leaderboard.gpu_job(submission_id,scope,operation_id,request,scoring_task,mode,
+                        runner,placement_policy,case_id,agent_id,queue_deadline)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,to_timestamp(%s))
+                """,
+                    (
+                        sub_id,
+                        self.scope,
+                        op,
+                        Json(request),
+                        Json(req.task.to_dict()),
+                        mode.value,
+                        req.gpus[0],
+                        request["placement_policy"],
+                        request.get("case_id", req.leaderboard),
+                        request.get("agent_id", str(req.user_id)),
+                        deadline,
+                    ),
+                )
+            job_id = db.upsert_submission_job_status(
+                sub_id, state, last_heartbeat=now, commit=False
+            )
+            db.connection.commit()
+        return sub_id, job_id, request is not None
+
+    def cancel_submission(self, sub_id: int) -> bool:
+        with self.db as db:
+            db.cursor.execute(
+                """UPDATE leaderboard.gpu_job SET cancel_requested=true
+                WHERE submission_id=%s AND scope=%s AND next_poll IS NOT NULL""",
+                (sub_id, self.scope),
+            )
+            found = db.cursor.rowcount == 1
+            db.connection.commit()
+            return found
+
+    @staticmethod
+    def _publish_state(
+        db, sub_id: int, state: str, *, terminal: bool = False, error: str | None = None
+    ) -> None:
+        """Update native history and scheduler state under the same row lock."""
+        db.cursor.execute(
+            """
+            UPDATE leaderboard.gpu_job SET state=%s,
+                next_poll=CASE WHEN %s THEN NULL ELSE next_poll END,
+                queue_seconds=queue_seconds+CASE WHEN %s AND wait_since IS NOT NULL
+                    THEN GREATEST(0,EXTRACT(epoch FROM clock_timestamp()-wait_since)) ELSE 0 END,
+                wait_since=CASE WHEN %s THEN NULL ELSE wait_since END WHERE submission_id=%s
+        """,
+            (state, terminal, terminal, terminal, sub_id),
+        )
+        db.upsert_submission_job_status(
+            sub_id, state, error, dt.datetime.now(dt.timezone.utc), commit=False
+        )
+        if terminal:
+            db.cursor.execute("UPDATE leaderboard.submission SET done=true WHERE id=%s", (sub_id,))
+
+    def _take(self) -> Dispatch | None:
+        with self.db as db, db.connection.cursor(cursor_factory=RealDictCursor) as cur:
+            # Least recently served case, then agent, then FIFO among its waiting submissions.
+            cur.execute(
+                """
+                SELECT j.*,a.host,a.acquired_at FROM leaderboard.gpu_job j
+                LEFT JOIN leaderboard.gpu_attempt a ON a.id=j.attempt_id
+                WHERE scope=%s AND next_poll <= clock_timestamp()
+                ORDER BY (j.state <> 'waiting_for_gpu') DESC,
+                  (SELECT MAX(t.created_at) FROM leaderboard.gpu_attempt t JOIN leaderboard.gpu_job k
+                    USING(submission_id) WHERE k.scope=j.scope AND k.case_id=j.case_id) NULLS FIRST,
+                  (SELECT MAX(t.created_at) FROM leaderboard.gpu_attempt t JOIN leaderboard.gpu_job k
+                    USING(submission_id) WHERE k.scope=j.scope AND k.case_id=j.case_id AND k.agent_id=j.agent_id)
+                    NULLS FIRST,j.next_poll,j.submission_id
+                LIMIT 1 FOR UPDATE OF j SKIP LOCKED""",
+                (self.scope,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            sub_id = row["submission_id"]
+            request = row["request"]
+            hosts = request["hosts"]
+            host = row["host"]
+            attempt = row["attempt_id"]
+            if row["state"] == "waiting_for_gpu":
+                if row["cancel_requested"] or row["queue_deadline"].timestamp() <= time.time():
+                    state = "cancelled" if row["cancel_requested"] else "queue_expired"
+                    self._publish_state(db, sub_id, state, terminal=True)
+                    db.connection.commit()
+                    return None
+                attempt = str(uuid.uuid4())
+                host = hosts[row["host_offset"] % len(hosts)]
+                cur.execute(
+                    """INSERT INTO leaderboard.gpu_attempt(id,submission_id,host,state)
+                    VALUES (%s,%s,%s,'claiming')""",
+                    (attempt, sub_id, host),
+                )
+                cur.execute(
+                    """UPDATE leaderboard.gpu_job SET attempt_id=%s,host_offset=host_offset+1
+                    WHERE submission_id=%s""",
+                    (attempt, sub_id),
+                )
+                self._publish_state(db, sub_id, "claiming")
+                action = "claim"
+            else:
+                over_time = row["acquired_at"] is not None and (
+                    time.time()
+                    > row["acquired_at"].timestamp() + request["execution_timeout_seconds"]
+                )
+                action = "cancel" if row["cancel_requested"] or over_time else "status"
+            # Other coordinators may reconcile after a crash or lost reply. Executor IDs are idempotent.
+            cur.execute(
+                """UPDATE leaderboard.gpu_job SET next_poll=clock_timestamp()+interval '10 seconds'
+                WHERE submission_id=%s""",
+                (sub_id,),
+            )
+            db.connection.commit()
+            return Dispatch(sub_id, host, str(attempt), action, request)
+
+    def _finish_runs(self, db, row: dict, reply: dict) -> tuple[str, str | None]:
+        from libkernelbot.background_submission_manager import _ranked_completion_status
+
+        results = self.launcher.results(reply)
+        mode = SubmissionMode(row["mode"])
+        expected = 2 if mode == SubmissionMode.LEADERBOARD else 1
+        if len(results) != expected:
+            return "failed", "Executor returned an incomplete set of validation passes"
+        status, error = _ranked_completion_status(mode, [row["runner"]], results)
+        task = LeaderboardTask.from_dict(row["scoring_task"])
+        for phase, result in enumerate(results):
+            if not result.success:
+                continue
+            score = None
+            if status == "succeeded" and "leaderboard" in result.runs:
+                score = compute_score(
+                    result,
+                    task,
+                    row["submission_id"],
+                    self.backend.score_providers.get(task.score_provider),
+                )
+            for name, value in result.runs.items():
+                if value.run is not None:
+                    db.create_submission_run(
+                        row["submission_id"],
+                        value.start,
+                        value.end,
+                        name,
+                        phase == 1,
+                        row["runner"],
+                        score if name == "leaderboard" else None,
+                        value.compilation,
+                        value.run,
+                        result.system,
+                        commit=False,
+                    )
+        return status, error
+
+    def _record(self, work: Dispatch, reply: dict) -> None:
+        with self.db as db, db.connection.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """SELECT j.*,a.acquired_at FROM leaderboard.gpu_job j
+                JOIN leaderboard.gpu_attempt a ON a.id=j.attempt_id
+                WHERE j.submission_id=%s AND j.attempt_id=%s AND j.next_poll IS NOT NULL
+                AND a.finished_at IS NULL FOR UPDATE OF j""",
+                (work.submission_id, work.attempt_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                return
+            sub_id = work.submission_id
+            state = reply["state"]
+            if state == "unresolved":
+                state = "reconciling"
+            acquired = reply.get("acquired_at")
+            if acquired is not None and row["acquired_at"] is None:
+                cur.execute(
+                    """UPDATE leaderboard.gpu_job SET
+                    queue_seconds=queue_seconds+GREATEST(0,EXTRACT(epoch FROM to_timestamp(%s)-wait_since)),
+                    wait_since=NULL WHERE submission_id=%s""",
+                    (acquired, sub_id),
+                )
+            evidence = reply.get("clock_evidence") or {}
+            evidence = evidence.get("leaderboard", evidence)
+            evidence = {
+                k: evidence[k]
+                for k in ("requested_mhz", "observed_mhz", "active_samples", "compliant")
+                if k in evidence
+            }
+            cur.execute(
+                """UPDATE leaderboard.gpu_attempt SET state=%s, acquired_at=COALESCE(acquired_at,to_timestamp(%s)),
+                gpu_uuid=COALESCE(gpu_uuid,%s),gpu_index=COALESCE(gpu_index,%s),clock_evidence=COALESCE(%s,clock_evidence)
+                WHERE id=%s""",
+                (
+                    state,
+                    acquired,
+                    reply.get("gpu_uuid"),
+                    reply.get("gpu_index"),
+                    Json(evidence) if evidence else None,
+                    work.attempt_id,
+                ),
+            )
+            if state in ("claiming", "running", "reconciling"):
+                self._publish_state(db, sub_id, state)
+            else:
+                gpu_seconds = max(0, float(reply.get("gpu_seconds") or 0))
+                cur.execute(
+                    """UPDATE leaderboard.gpu_attempt SET finished_at=clock_timestamp(),gpu_seconds=%s,
+                              receipt=%s WHERE id=%s""",
+                    (gpu_seconds, Json(reply), work.attempt_id),
+                )
+                cur.execute(
+                    "UPDATE leaderboard.gpu_job SET gpu_seconds=gpu_seconds+%s WHERE submission_id=%s",
+                    (gpu_seconds, sub_id),
+                )
+                if row["cancel_requested"] or state == "cancelled":
+                    final = "cancelled" if row["cancel_requested"] else "timed_out"
+                    self._publish_state(db, sub_id, final, terminal=True)
+                elif state in ("busy", "absent", "contended"):
+                    cur.execute(
+                        """UPDATE leaderboard.gpu_job SET attempt_id=NULL,wait_since=COALESCE(wait_since,clock_timestamp())
+                                   WHERE submission_id=%s""",
+                        (sub_id,),
+                    )
+                    self._publish_state(db, sub_id, "waiting_for_gpu")
+                elif state == "completed":
+                    final, error = self._finish_runs(db, row, reply)
+                    self._publish_state(db, sub_id, final, terminal=True, error=error)
+                elif state in ("failed", "timed_out"):
+                    self._publish_state(
+                        db,
+                        sub_id,
+                        state,
+                        terminal=True,
+                        error="Executor failed to complete the benchmark",
+                    )
+                else:
+                    raise ValueError(f"Unknown executor state {state!r}")
+            cur.execute(
+                """UPDATE leaderboard.gpu_job SET next_poll=clock_timestamp()+%s*interval '1 second'
+                         WHERE submission_id=%s AND next_poll IS NOT NULL""",
+                (self.interval, sub_id),
+            )
+            db.connection.commit()
+
+    async def _step(self, work: Dispatch) -> None:
+        try:
+            if work.action == "claim":
+                reply = await self.launcher.claim(work.host, work.attempt_id, work.request)
+            elif work.action == "cancel":
+                reply = await self.launcher.cancel(work.host, work.attempt_id)
+            else:
+                reply = await self.launcher.status(work.host, work.attempt_id)
+        except Exception:
+            logger.warning("Lost executor reply for attempt %s", work.attempt_id, exc_info=True)
+            reply = {"state": "reconciling"}
+        self._record(work, reply)
+
+    async def _serve(self) -> None:
+        pending: set[asyncio.Task] = set()
+        try:
+            while True:
+                try:
+                    while len(pending) < 16 and (work := self._take()) is not None:
+                        pending.add(asyncio.create_task(self._step(work)))
+                    if pending:
+                        done, pending = await asyncio.wait(
+                            pending, timeout=self.interval, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        for task in done:
+                            if error := task.exception():
+                                logger.error("GPU dispatch will reconcile", exc_info=error)
+                    else:
+                        await asyncio.sleep(self.interval)
+                except Exception:
+                    logger.exception("Failed to poll GPU jobs")
+                    await asyncio.sleep(self.interval)
+        finally:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
