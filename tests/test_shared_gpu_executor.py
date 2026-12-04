@@ -228,3 +228,22 @@ def test_trusted_factory_registration(make_executor, monkeypatch):
     )
     assert register_shared_gpu_launcher(backend, __name__ + ":fixture_factory") is launcher
     assert backend.shared_gpu_launcher is launcher and seen == [launcher]
+
+
+@pytest.mark.asyncio
+async def test_unavailable_host_before_and_after_claim():
+    register_gpu("FailoverTest", value="FailoverTest", runner="shared", arch="100")
+    calls = []
+
+    def transport(message):
+        calls.append(message["op"])
+        if message["op"] == "health" and len(calls) > 1:
+            return {"host": "one"}
+        raise OSError("connection dropped")
+
+    launcher = SharedGpuLauncher("FailoverTest", {"one": transport}, lambda *_: request_for("one"))
+    assert (await launcher.claim("one", "first", request_for("one")))["state"] == "busy"
+    assert calls == ["health"]
+    with pytest.raises(OSError, match="connection dropped"):
+        await launcher.claim("one", "second", request_for("one"))
+    assert calls == ["health", "health", "claim"]

@@ -118,6 +118,14 @@ class SharedGpuLauncher(Launcher):
         """Try to acquire a host-local device and start one bounded attempt."""
         if host not in request["hosts"]:
             raise ValueError("Host outside the submission placement policy")
+        # No mutating RPC has been sent at this point. A disconnected host can be
+        # skipped safely; transport errors after dispatch must go to reconciliation.
+        try:
+            health = await asyncio.to_thread(self.hosts[host], {"op": "health"})
+        except (OSError, RuntimeError, EOFError, ValueError):
+            return {"state": "busy", "host": host, "attempt_id": attempt_id}
+        if health.get("host") != host:
+            return {"state": "busy", "host": host, "attempt_id": attempt_id}
         return await asyncio.to_thread(
             self.hosts[host], {"op": "claim", "attempt_id": attempt_id, "request": request}
         )
