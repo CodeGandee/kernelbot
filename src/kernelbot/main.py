@@ -24,6 +24,7 @@ from libkernelbot.application_validation import ApplicationValidationService
 from libkernelbot.backend import KernelBackend
 from libkernelbot.background_submission_manager import BackgroundSubmissionManager
 from libkernelbot.launchers import GitHubLauncher, ModalLauncher
+from libkernelbot.launchers.shared_gpu import register_shared_gpu_launcher
 from libkernelbot.utils import setup_logging
 
 logger = setup_logging(__name__)
@@ -32,6 +33,10 @@ logger = setup_logging(__name__)
 def create_backend(debug_mode: bool = False) -> KernelBackend:
     """Create and configure a KernelBackend with launchers."""
     backend = KernelBackend(env=env, debug_mode=debug_mode)
+    factory = os.getenv("KERNELBOT_SHARED_GPU_FACTORY")
+    if factory:
+        register_shared_gpu_launcher(backend, factory)
+        return backend
     backend.register_launcher(ModalLauncher(consts.MODAL_CUDA_INCLUDE_DIRS))
     backend.register_launcher(
         GitHubLauncher(env.GITHUB_REPO, env.GITHUB_TOKEN, env.GITHUB_WORKFLOW_BRANCH)
@@ -289,6 +294,7 @@ async def start_bot_and_api(debug_mode: bool):
     finally:
         await validation_service.stop()
         await manager.stop()
+
 
 def on_unhandled_exception(loop, context):
     logger.exception("Unhandled exception: %s", context["message"], exc_info=context["exception"])

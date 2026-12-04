@@ -1,0 +1,230 @@
+"""Boundary tests for the real supervisor, filesystem leases and RPC adapter."""
+
+import asyncio
+import concurrent.futures
+import datetime as dt
+import fcntl
+import functools
+import hashlib
+import json
+import os
+import signal
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from libkernelbot.consts import SubmissionMode, register_gpu
+from libkernelbot.gpu_executor import CleanupUncertain, DeviceContention, GpuExecutor
+from libkernelbot.launchers.shared_gpu import SharedGpuLauncher, register_shared_gpu_launcher
+from libkernelbot.run_eval import EvalResult, FullResult, RunResult, SystemInfo
+
+GPU = "GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+GPU2 = "GPU-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+
+
+def evaluate_fixture(directory, phase, placement):
+    """Run an importable evaluator in a separate process and retain its observations."""
+    root = Path(directory)
+    (root / placement["attempt_id"]).mkdir(exist_ok=True)
+    (root / placement["attempt_id"] / "pid").write_text(str(os.getpid()))
+    with (root / placement["attempt_id"] / "journal").open("a") as journal:
+        journal.write(json.dumps([phase["phase"], phase["seed"], placement["gpu_uuid"]]) + "\n")
+    if "hold" in phase:
+        while not (root / phase["hold"]).exists():
+            if Path(placement["cancel_path"]).exists():
+                raise InterruptedError("cancelled")
+            time.sleep(0.01)
+    if phase.get("contended"):
+        raise DeviceContention("foreign PID")
+    if phase.get("uncertain"):
+        raise CleanupUncertain("clock policy pending")
+    now = dt.datetime.now(dt.timezone.utc)
+    passed = phase.get("passed", True)
+    run = RunResult(
+        True,
+        passed,
+        "fixture",
+        "",
+        "",
+        0,
+        0.01,
+        {"campaign": {"clock_evidence": {"observed_mhz": [1500], "before": {"pids": [665]}}}},
+    )
+    return FullResult(
+        True,
+        "",
+        SystemInfo(hostname=placement["host"]),
+        {"leaderboard": EvalResult(now, now, None, run, None)},
+    )
+
+
+@pytest.fixture
+def make_executor(tmp_path):
+    def create(host="one", probe=lambda uuid: (5, True), device=GPU):
+        return GpuExecutor(
+            host,
+            tmp_path / host / "state",
+            tmp_path / host / "locks",
+            [device],
+            functools.partial(evaluate_fixture, str(tmp_path)),
+            probe=probe,
+        )
+
+    return create
+
+
+def request_for(*hosts, hold=False):
+    public = {"phase": "leaderboard", "seed": 7}
+    if hold:
+        public["hold"] = "release"
+    return {
+        "hosts": list(hosts),
+        "devices": {host: [GPU if host == "one" else GPU2] for host in hosts},
+        "passes": [public, {"phase": "private", "seed": 3, "passed": False}],
+        "queue_deadline": time.time() + 25,
+        "execution_timeout_seconds": 20,
+        "placement_policy": "pooled",
+    }
+
+
+def rpc(executor, op, attempt_id="job", request=None):
+    return executor.handle({"op": op, "attempt_id": attempt_id, "request": request})
+
+
+def terminal(executor, attempt_id="job"):
+    for _ in range(500):
+        receipt = rpc(executor, "status", attempt_id)
+        if receipt["state"] != "running":
+            return receipt
+        time.sleep(0.015)
+    raise AssertionError("No terminal receipt")
+
+
+def test_one_claim_and_grouped_native_results(make_executor, tmp_path):
+    executor = make_executor()
+    req = request_for("one", hold=True)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        answers = list(pool.map(lambda key: rpc(executor, "claim", key, req), ["a", "b"]))
+    assert sorted(row["state"] for row in answers) == ["busy", "running"]
+    job = next(row["attempt_id"] for row in answers if row["state"] == "running")
+    # Rebuild broker object to simulate losing the original connection.
+    restarted = make_executor()
+    assert rpc(restarted, "claim", job, req)["state"] == "running"
+    assert rpc(restarted, "status", job)["gpu_index"] == 5
+    (tmp_path / "release").touch()
+    receipt = terminal(restarted, job)
+    assert receipt["state"] == "completed"
+    assert json.loads((tmp_path / job / "journal").read_text().splitlines()[1]) == [
+        "private",
+        3,
+        GPU,
+    ]
+    assert receipt["clock_evidence"] == {
+        phase: {"observed_mhz": [1500]} for phase in ["leaderboard", "private"]
+    }
+    results = SharedGpuLauncher.results(receipt)
+    assert [r.runs["leaderboard"].run.passed for r in results] == [True, False]
+    assert rpc(restarted, "claim", job, req) == receipt
+
+
+def test_agent_lock_and_fenced_status(make_executor):
+    executor = make_executor()
+    key = hashlib.sha256(GPU.encode()).hexdigest()
+    with (executor.lock_dir / f"{key}.lock").open("a") as agent:
+        fcntl.flock(agent, fcntl.LOCK_EX)
+        assert rpc(executor, "claim", request=request_for("one"))["state"] == "busy"
+    assert rpc(executor, "claim", request=request_for("one"))["state"] == "busy"
+    for op, state in (("status", "absent"), ("cancel", "cancelled")):
+        assert rpc(executor, op, op)["state"] == state
+        assert rpc(executor, "claim", op, request_for("one"))["state"] == state
+
+
+def test_telemetry_and_deadline(make_executor):
+    def unavailable(uuid):
+        raise ValueError("GPU telemetry unavailable")
+
+    for probe in (unavailable, lambda uuid: (3, False)):
+        executor = make_executor(probe=probe)
+        assert (
+            rpc(executor, "claim", str(time.monotonic_ns()), request_for("one"))["state"] == "busy"
+        )
+    req = request_for("one")
+    req["queue_deadline"] = time.time() - 1
+    assert rpc(make_executor(), "claim", request=req)["state"] == "busy"
+
+
+@pytest.mark.parametrize("contention_type", ["contended", "uncertain"])
+def test_measurement_contention_and_clock_quarantine(make_executor, contention_type):
+    executor = make_executor()
+    req = request_for("one")
+    req["passes"][1][contention_type] = True
+    rpc(executor, "claim", request=req)
+    receipt = terminal(executor)
+    assert receipt["state"] == "contended" and "results" not in receipt
+    new = rpc(executor, "claim", "retry", request_for("one"))
+    assert new["state"] == ("running" if contention_type == "contended" else "busy")
+    if new["state"] == "running":
+        assert terminal(executor, "retry")["state"] == "completed"
+
+
+def test_lost_supervisor_quarantines_device(make_executor, tmp_path):
+    executor = make_executor()
+    rpc(executor, "claim", request=request_for("one", hold=True))
+    pid_path = tmp_path / "job" / "pid"
+    for _ in range(400):
+        if pid_path.is_file() and pid_path.read_text():
+            break
+        time.sleep(0.02)
+    os.kill(int(pid_path.read_text()), signal.SIGKILL)
+    assert terminal(executor)["state"] == "unresolved"
+    assert rpc(executor, "claim", "retry", request_for("one"))["state"] == "busy"
+
+
+def test_active_cancellation_and_reuse(make_executor):
+    executor = make_executor()
+    rpc(executor, "claim", request=request_for("one", hold=True))
+    rpc(executor, "cancel")
+    assert terminal(executor)["state"] == "cancelled"
+    assert rpc(executor, "claim", "retry", request_for("one"))["state"] == "running"
+    assert terminal(executor, "retry")["state"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_launcher_pool_and_pinned_policy(make_executor, tmp_path):
+    register_gpu("PoolTest", value="PoolTest", runner="shared", arch="100")
+    a, b = make_executor(), make_executor("two", device=GPU2)
+    request = request_for("one", "two", hold=True)
+    sched = SharedGpuLauncher("PoolTest", {"one": a.handle, "two": b.handle}, lambda *_: request)
+    assert (
+        sched.prepare(SimpleNamespace(gpus=["PoolTest"]), SubmissionMode.LEADERBOARD, 1) is request
+    )
+    receipts = await asyncio.gather(
+        sched.claim("one", "a", request), sched.claim("two", "b", request)
+    )
+    assert [(r["state"], r["gpu_uuid"]) for r in receipts] == [("running", GPU), ("running", GPU2)]
+    pinned = request_for("one")
+    pinned["placement_policy"] = "reference"
+    assert (await sched.claim("one", "pinned", pinned))["state"] == "busy"
+    with pytest.raises(ValueError, match="outside"):
+        await sched.claim("two", "pinned2", pinned)
+    (tmp_path / "release").touch()
+    assert terminal(a, "a")["state"] == terminal(b, "b")["state"] == "completed"
+    request["hosts"].append("unqualified")
+    with pytest.raises(ValueError):
+        sched.prepare(SimpleNamespace(gpus=["PoolTest"]), SubmissionMode.LEADERBOARD, 1)
+
+
+def test_trusted_factory_registration(make_executor, monkeypatch):
+    import sys
+
+    register_gpu("FactoryTest", value="FactoryTest", runner="shared", arch="100")
+    backend = SimpleNamespace(register_launcher=lambda launcher: seen.append(launcher))
+    seen = []
+    launcher = SharedGpuLauncher("FactoryTest", {"one": make_executor().handle}, lambda *_: None)
+    monkeypatch.setattr(
+        sys.modules[__name__], "fixture_factory", lambda backend: launcher, raising=False
+    )
+    assert register_shared_gpu_launcher(backend, __name__ + ":fixture_factory") is launcher
+    assert backend.shared_gpu_launcher is launcher and seen == [launcher]

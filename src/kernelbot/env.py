@@ -50,7 +50,9 @@ env.APPLICATION_VALIDATION_ENABLED = os.getenv(
 
 def init_environment(skip_discord: bool = False):
     """Validate required environment variables."""
-    required_env_vars = ["GITHUB_TOKEN", "GITHUB_REPO"]
+    required_env_vars = (
+        [] if os.getenv("KERNELBOT_SHARED_GPU_FACTORY") else ["GITHUB_TOKEN", "GITHUB_REPO"]
+    )
     if not skip_discord:
         required_env_vars.append("DISCORD_TOKEN")
     for var in required_env_vars:
