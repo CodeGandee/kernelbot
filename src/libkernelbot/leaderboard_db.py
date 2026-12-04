@@ -1730,7 +1730,7 @@ class LeaderboardDB:
             for r in runs
         ]
 
-        return SubmissionItem(
+        item = SubmissionItem(
             submission_id=submission_id,
             leaderboard_id=submission[0],
             leaderboard_name=submission[1],
@@ -1743,8 +1743,10 @@ class LeaderboardDB:
             job_status=submission[7],
             job_error=submission[8],
             job_last_heartbeat=submission[9],
-            scheduling=submission[10],
         )
+        if submission[10] is not None:
+            item["scheduling"] = submission[10]
+        return item
 
     def get_leaderboard_submission_count(
         self,

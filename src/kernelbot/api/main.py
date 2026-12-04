@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import datetime
+import hashlib
 import hmac
 import json
 import os
@@ -15,13 +16,14 @@ from pydantic import BaseModel, ConfigDict, StrictStr
 from kernelbot.env import env
 from libkernelbot.application_validation import ApplicationValidationService
 from libkernelbot.backend import KernelBackend
-from libkernelbot.gpu_scheduler import DurableGpuScheduler
 from libkernelbot.background_submission_manager import BackgroundSubmissionManager
 from libkernelbot.consts import SubmissionMode, get_gpu_by_name
 from libkernelbot.db_types import IdentityType
+from libkernelbot.gpu_scheduler import DurableGpuScheduler
 from libkernelbot.leaderboard_db import LeaderboardDB, LeaderboardRankedEntry
 from libkernelbot.problem_sync import sync_problems
 from libkernelbot.profiling import ProfileOptions
+from libkernelbot.run_eval import EvalResult, FullResult, RunResult, SystemInfo
 from libkernelbot.submission import (
     ProcessedSubmissionRequest,
     SubmissionRequest,
@@ -411,6 +413,58 @@ async def cli_auth(auth_provider: str, code: str, state: str, db_context=Depends
     }
 
 
+def _apply_idempotency_key(req: SubmissionRequest, key: str | None) -> None:
+    if key is not None:
+        # HTTP keys cannot collide with another owner's operations or trusted campaign IDs.
+        digest = hashlib.sha256(json.dumps([str(req.user_id), key]).encode()).hexdigest()
+        req.context = {**(req.context or {}), "operation_id": f"http:{digest}"}
+
+
+async def _stream_scheduled_submission(sub_id: int, backend: KernelBackend):
+    """Stream the committed placement and the public ranked result to the submitting user."""
+    while True:
+        with backend.db as db:
+            record = db.get_submission_by_id(sub_id)
+        if record is None:
+            yield 'event: error\ndata: {"status":"error","detail":"Submission removed"}\n\n'
+            return
+        placement = record.get("scheduling")
+        state = record["job_status"]
+        if record["done"]:
+            break
+        update = {"submission_id": sub_id, "status": state, "scheduling": placement}
+        yield f"event: status\ndata: {json.dumps(update, default=json_serializer)}\n\n"
+        await asyncio.sleep(2)
+    reports = [f"Submission {sub_id}: {state}"]
+    public = FullResult(state == "succeeded", record.get("job_error") or "", SystemInfo())
+    for row in record["runs"]:
+        if row["secret"] or row["mode"] != "leaderboard":
+            continue
+        public.system.gpu = row["runner"]
+        # The SSE consumer gets public timing fields and the filtered placement view.
+        timing = {
+            key: value
+            for key, value in row["result"].items()
+            if (key == "benchmark-count" or key.startswith("benchmark."))
+            and isinstance(value, (int, float))
+        }
+        meta = row["meta"]
+        run = RunResult(
+            meta["success"], row["passed"], "", "", "", meta["exit_code"], meta["duration"], timing
+        )
+        public.runs[row["mode"]] = EvalResult(row["start_time"], row["end_time"], None, run, None)
+        if row["score"] is not None:
+            reports.append(f"Official score: {row['score']}")
+    payload = {
+        "status": "success",
+        "submission_id": sub_id,
+        "scheduling": placement,
+        "results": [asdict(public)],
+        "reports": reports,
+    }
+    yield f"event: result\ndata: {json.dumps(payload, default=json_serializer)}\n\n"
+
+
 async def _stream_submission_response(
     submission_request: SubmissionRequest,
     submission_mode_enum: SubmissionMode,
@@ -589,6 +643,7 @@ async def run_submission(  # noqa: C901
     file: UploadFile,
     user_info: Annotated[dict, Depends(validate_cli_header)],
     db_context=Depends(get_db),
+    idempotency_key: Annotated[str | None, Header(max_length=256)] = None,
 ) -> StreamingResponse:
     """An endpoint that runs a submission on a given leaderboard, runner, and GPU type.
     Streams status updates and the final result via Server-Sent Events (SSE).
@@ -612,6 +667,20 @@ async def run_submission(  # noqa: C901
     submission_request, submission_mode_enum = await to_submit_info(
         user_info, submission_mode, file, leaderboard_name, gpu_type, db_context
     )
+    _apply_idempotency_key(submission_request, idempotency_key)
+    scheduler = getattr(background_submission_manager, "gpu_scheduler", None)
+    if (
+        submission_mode_enum == SubmissionMode.LEADERBOARD
+        and isinstance(scheduler, DurableGpuScheduler)
+        and gpu_type == scheduler.launcher.gpu_name
+    ):
+        req = prepare_submission(submission_request, backend_instance, submission_mode_enum)
+        sub_id, _ = await enqueue_background_job(
+            req, submission_mode_enum, backend_instance, background_submission_manager
+        )
+        return StreamingResponse(
+            _stream_scheduled_submission(sub_id, backend_instance), media_type="text/event-stream"
+        )
     generator = _stream_submission_response(
         submission_request=submission_request,
         submission_mode_enum=submission_mode_enum,
@@ -660,6 +729,7 @@ async def run_submission_async(
     file: UploadFile,
     user_info: Annotated[dict, Depends(validate_user_header)],
     db_context=Depends(get_db),
+    idempotency_key: Annotated[str | None, Header(max_length=256)] = None,
 ) -> Any:
     """An endpoint that runs a submission on a given leaderboard, runner, and GPU type.
 
@@ -688,6 +758,7 @@ async def run_submission_async(
                 user_info, submission_mode, file, leaderboard_name, gpu_type, db_context
             )
 
+            _apply_idempotency_key(submission_request, idempotency_key)
             req = prepare_submission(submission_request, backend_instance, submission_mode_enum)
 
         except KernelBotError as e:
@@ -941,10 +1012,14 @@ async def admin_stats(
 
 
 @app.post("/admin/submissions/{submission_id}/cancel")
-async def cancel_scheduled_submission(submission_id: int, _: Annotated[None, Depends(require_admin)]) -> dict:
+async def cancel_scheduled_submission(
+    submission_id: int, _: Annotated[None, Depends(require_admin)]
+) -> dict:
     """Request cancellation, including a job that is waiting for a device."""
     scheduler = getattr(background_submission_manager, "gpu_scheduler", None)
-    if not isinstance(scheduler, DurableGpuScheduler) or not scheduler.cancel_submission(submission_id):
+    if not isinstance(scheduler, DurableGpuScheduler) or not scheduler.cancel_submission(
+        submission_id
+    ):
         raise HTTPException(status_code=409, detail="Submission has no active scheduled job")
     return {"submission_id": submission_id, "cancel_requested": True}
 
@@ -1238,7 +1313,11 @@ async def get_user_submission(
                     "status": submission.get("job_status"),
                     "error": submission.get("job_error"),
                     "last_heartbeat": submission.get("job_last_heartbeat"),
-                    **({"scheduling": submission["scheduling"]} if submission.get("scheduling") else {}),
+                    **(
+                        {"scheduling": submission["scheduling"]}
+                        if submission.get("scheduling")
+                        else {}
+                    ),
                 },
                 "runner_queue": runner_queue,
             }

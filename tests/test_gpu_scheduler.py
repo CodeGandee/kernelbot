@@ -1,6 +1,8 @@
 """Native scheduling integration tests using disposable PostgreSQL data and a simulated executor."""
 
+import dataclasses
 import datetime as dt
+import json
 import os
 import time
 import uuid
@@ -24,21 +26,26 @@ class Executor:
         self.pass_private = True
 
     def prepare(self, req, mode, sub_id):
-        return dict(
-            hosts=["host-a", "host-b"],
-            queue_deadline=self.deadline,
-            placement_policy="pooled",
-            execution_timeout_seconds=20,
-            case_id="case1",
-            passes=[req.code, req.secret_seed],
-        )
+        return {
+            "hosts": ["host-a", "host-b"],
+            "queue_deadline": self.deadline,
+            "placement_policy": "pooled",
+            "max_outstanding_per_agent": (req.context or {}).get("limit"),
+            "execution_timeout_seconds": 20,
+            "case_id": (req.context or {}).get("case_id", "case1"),
+            "passes": [req.code, req.secret_seed],
+        }
 
     async def claim(self, host, attempt_id, request):
         if self.busy:
             return {"state": "busy"}
-        state = dict(
-            state="running", host=host, gpu_uuid="GPU-test", gpu_index=3, acquired_at=time.time()
-        )
+        state = {
+            "state": "running",
+            "host": host,
+            "gpu_uuid": "GPU-test",
+            "gpu_index": 3,
+            "acquired_at": time.time(),
+        }
         self.states[attempt_id] = state
         return state
 
@@ -182,7 +189,8 @@ def test_cancel_and_expire(fixture, cancel):
     else:
         with db:
             db.cursor.execute(
-                "UPDATE leaderboard.gpu_job SET queue_deadline=clock_timestamp() WHERE submission_id=%s",
+                """UPDATE leaderboard.gpu_job SET queue_deadline=clock_timestamp()
+                   WHERE submission_id=%s""",
                 (sub_id,),
             )
             db.connection.commit()
@@ -210,3 +218,133 @@ async def test_contended_attempt_requeues_and_rejects_late_result(fixture):
             and sub["job_status"] == "claiming"
             and sub["scheduling"]["gpu_seconds"] == 1
         )
+
+
+@pytest.mark.asyncio
+async def test_drain_accepted_work_after_cutoff_and_wait_budget(fixture):
+    scheduler, exe, req, db = fixture
+    sub_id, _, _ = scheduler.accept(req, SubmissionMode.LEADERBOARD)
+    scheduler.backend.check_submission_admission.side_effect = ValueError("cutoff")
+    with pytest.raises(ValueError, match="cutoff"):
+        scheduler.accept(dataclasses.replace(req, context={}), SubmissionMode.LEADERBOARD)
+    with db:
+        db.cursor.execute(
+            """UPDATE leaderboard.gpu_job SET wait_since=clock_timestamp()-interval '1 hour'
+               WHERE submission_id=%s""",
+            (sub_id,),
+        )
+        db.connection.commit()
+    recovered = DurableGpuScheduler(scheduler.backend, exe, scheduler.scope, interval=0)
+    claim = recovered._take()
+    await recovered._step(claim)
+    assert recovered._take().action == "status"
+    with db:
+        placement = db.get_submission_by_id(sub_id)["scheduling"]
+        assert placement["gpu_seconds"] < 10
+        assert placement["queue_seconds"] >= 3600
+
+
+def test_dispatch_rotates_cases_then_agents(fixture):
+    scheduler, _, req, _ = fixture
+
+    def queue(case, agent):
+        return scheduler.accept(
+            dataclasses.replace(
+                req, user_id=agent, context={"operation_id": uuid.uuid4().hex, "case_id": case}
+            ),
+            SubmissionMode.LEADERBOARD,
+        )[0]
+
+    first, same, other_agent, other_case = [
+        queue(case, agent) for case, agent in [("one", 3), ("one", 3), ("one", 4), ("two", 3)]
+    ]
+    assert [scheduler._take().submission_id for _ in range(4)] == [
+        first,
+        other_case,
+        other_agent,
+        same,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_authenticated_status_and_sse_hide_private_data(fixture, monkeypatch):
+    from kernelbot.api import main
+
+    scheduler, exe, req, db = fixture
+    sub_id, _, _ = scheduler.accept(req, SubmissionMode.LEADERBOARD)
+    monkeypatch.setattr(main, "backend_instance", None)
+
+    async def no_queue(record):
+        return None
+
+    monkeypatch.setattr(main, "get_submission_runner_queue_status", no_queue)
+
+    async def check_state(state):
+        record = await main.get_user_submission(sub_id, {"user_id": req.user_id}, db)
+        assert record["job"]["scheduling"]["state"] == state
+        with pytest.raises(main.HTTPException) as err:
+            await main.get_user_submission(sub_id, {"user_id": "unrelated"}, db)
+        assert err.value.status_code == 403
+
+    await check_state("waiting_for_gpu")
+    claimed = scheduler._take()
+    await scheduler._step(claimed)
+    await check_state("running")
+    scheduler._record(
+        claimed,
+        {
+            **exe.states[claimed.attempt_id],
+            "state": "completed",
+            "gpu_seconds": 1,
+            "clock_evidence": {
+                "leaderboard": {"requested_mhz": 1500},
+                "private": {"observed_mhz": ["secret-sentinel"]},
+            },
+        },
+    )
+    await check_state("succeeded")
+    with db:
+        db.cursor.execute(
+            "UPDATE leaderboard.runs SET result=%s::jsonb WHERE submission_id=%s AND secret",
+            ('{"key":"secret-sentinel"}', sub_id),
+        )
+        db.connection.commit()
+    stream = [event async for event in main._stream_scheduled_submission(sub_id, scheduler.backend)]
+    assert len(stream) == 1 and "secret-sentinel" not in stream[0]
+    data = json.loads(stream[0].split("data: ")[1])
+    assert data["scheduling"]["gpu_uuid"] == "GPU-test"
+    assert len(data["results"]) == 1 and data["results"][0]["runs"]["leaderboard"]["run"]["passed"]
+
+
+def test_outstanding_bound_and_idempotent_replay(fixture):
+    scheduler, _, req, db = fixture
+    req.context["limit"] = 1
+    accepted = scheduler.accept(req, SubmissionMode.LEADERBOARD)
+    assert scheduler.accept(req, SubmissionMode.LEADERBOARD) == accepted
+    new_req = dataclasses.replace(req, context={"operation_id": "another", "limit": 1})
+    with pytest.raises(Exception, match="Outstanding"):
+        scheduler.accept(new_req, SubmissionMode.LEADERBOARD)
+    with db:
+        assert db.get_leaderboard_submission_ids(req.leaderboard) == [accepted[0]]
+    scheduler.cancel_submission(accepted[0])
+    assert scheduler._take() is None
+    assert scheduler.accept(new_req, SubmissionMode.LEADERBOARD)[0] != accepted[0]
+
+
+@pytest.mark.asyncio
+async def test_two_coordinators_accept_same_operation_and_dispatch_once(fixture):
+    import asyncio
+
+    first, exe, req, db = fixture
+    second = DurableGpuScheduler(first.backend, exe, first.scope, interval=0)
+    accepted = await asyncio.gather(
+        *(
+            asyncio.to_thread(worker.accept, req, SubmissionMode.LEADERBOARD)
+            for worker in (first, second)
+        )
+    )
+    assert accepted[0] == accepted[1]
+    choices = await asyncio.gather(*(asyncio.to_thread(worker._take) for worker in (first, second)))
+    assert sum(choice is not None for choice in choices) == 1
+    with db:
+        assert db.get_leaderboard_submission_ids(req.leaderboard) == [accepted[0][0]]

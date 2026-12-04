@@ -26,6 +26,8 @@ logger = logging.getLogger(__name__)
 class ScheduledLauncher(Protocol):
     """Transport between the native scheduler and a trusted executor."""
 
+    gpu_name: str
+
     def prepare(
         self, req: ProcessedSubmissionRequest, mode: SubmissionMode, sub_id: int
     ) -> dict | None: ...
@@ -83,7 +85,7 @@ class DurableGpuScheduler:
                 )
                 db.cursor.execute(
                     """
-                    SELECT j.submission_id,js.id,s.user_id,l.name,c.code,j.mode
+                    SELECT j.submission_id,js.id,s.user_id,l.name,c.code,j.mode,s.file_name,j.runner
                     FROM leaderboard.gpu_job j
                     JOIN leaderboard.submission_job_status js USING(submission_id)
                     JOIN leaderboard.submission s ON s.id=j.submission_id
@@ -94,11 +96,20 @@ class DurableGpuScheduler:
                 )
                 previous = db.cursor.fetchone()
                 if previous:
-                    if (previous[2], previous[3], bytes(previous[4]), previous[5]) != (
+                    if (
+                        previous[2],
+                        previous[3],
+                        bytes(previous[4]),
+                        previous[5],
+                        previous[6],
+                        previous[7],
+                    ) != (
                         str(req.user_id),
                         req.leaderboard,
                         req.code.encode(),
                         mode.value,
+                        req.file_name,
+                        (req.gpus or [None])[0],
                     ):
                         raise KernelBotError(
                             "Operation already accepted with different inputs", code=409
@@ -129,13 +140,16 @@ class DurableGpuScheduler:
                 deadline = float(request["queue_deadline"])
                 if not math.isfinite(deadline) or deadline <= time.time():
                     raise KernelBotError("Queue deadline has expired", code=409)
+                agent = request.get("agent_id", str(req.user_id))
+                self._check_outstanding(db, agent, request.get("max_outstanding_per_agent"))
                 if should_precheck_submission(mode):
                     enforce_submission_precheck(req.code, req.file_name)
                 self.backend.check_submission_admission(req, mode, phase="execute")
                 state = "waiting_for_gpu"
                 db.cursor.execute(
                     """
-                    INSERT INTO leaderboard.gpu_job(submission_id,scope,operation_id,request,scoring_task,mode,
+                    INSERT INTO leaderboard.gpu_job(
+                        submission_id,scope,operation_id,request,scoring_task,mode,
                         runner,placement_policy,case_id,agent_id,queue_deadline)
                     VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,to_timestamp(%s))
                 """,
@@ -149,7 +163,7 @@ class DurableGpuScheduler:
                         req.gpus[0],
                         request["placement_policy"],
                         request.get("case_id", req.leaderboard),
-                        request.get("agent_id", str(req.user_id)),
+                        agent,
                         deadline,
                     ),
                 )
@@ -158,6 +172,22 @@ class DurableGpuScheduler:
             )
             db.connection.commit()
         return sub_id, job_id, request is not None
+
+    def _check_outstanding(self, db: LeaderboardDB, agent: str, limit: int | None) -> None:
+        if limit is not None:
+            if type(limit) is not int or limit < 1:
+                raise ValueError("max_outstanding_per_agent must be a positive integer")
+            db.cursor.execute(
+                "SELECT pg_advisory_xact_lock(hashtext(%s),hashtext(%s))",
+                (self.scope, f"admission:{agent}"),
+            )
+            db.cursor.execute(
+                """SELECT count(*) FROM leaderboard.gpu_job WHERE scope=%s
+                                 AND agent_id=%s AND next_poll IS NOT NULL""",
+                (self.scope, agent),
+            )
+            if db.cursor.fetchone()[0] >= limit:
+                raise KernelBotError("Outstanding scheduled submission limit reached", code=429)
 
     def cancel_submission(self, sub_id: int) -> bool:
         with self.db as db:
@@ -200,10 +230,13 @@ class DurableGpuScheduler:
                 LEFT JOIN leaderboard.gpu_attempt a ON a.id=j.attempt_id
                 WHERE scope=%s AND next_poll <= clock_timestamp()
                 ORDER BY (j.state <> 'waiting_for_gpu') DESC,
-                  (SELECT MAX(t.created_at) FROM leaderboard.gpu_attempt t JOIN leaderboard.gpu_job k
+                  (SELECT MAX(t.created_at) FROM leaderboard.gpu_attempt t
+                    JOIN leaderboard.gpu_job k
                     USING(submission_id) WHERE k.scope=j.scope AND k.case_id=j.case_id) NULLS FIRST,
-                  (SELECT MAX(t.created_at) FROM leaderboard.gpu_attempt t JOIN leaderboard.gpu_job k
-                    USING(submission_id) WHERE k.scope=j.scope AND k.case_id=j.case_id AND k.agent_id=j.agent_id)
+                  (SELECT MAX(t.created_at) FROM leaderboard.gpu_attempt t
+                    JOIN leaderboard.gpu_job k
+                    USING(submission_id) WHERE k.scope=j.scope AND k.case_id=j.case_id
+                    AND k.agent_id=j.agent_id)
                     NULLS FIRST,j.next_poll,j.submission_id
                 LIMIT 1 FOR UPDATE OF j SKIP LOCKED""",
                 (self.scope,),
@@ -242,9 +275,10 @@ class DurableGpuScheduler:
                     > row["acquired_at"].timestamp() + request["execution_timeout_seconds"]
                 )
                 action = "cancel" if row["cancel_requested"] or over_time else "status"
-            # Other coordinators may reconcile after a crash or lost reply. Executor IDs are idempotent.
+            # A second coordinator may reconcile this ID after a crash or lost reply.
             cur.execute(
-                """UPDATE leaderboard.gpu_job SET next_poll=clock_timestamp()+interval '10 seconds'
+                """UPDATE leaderboard.gpu_job SET
+                    next_poll=clock_timestamp()+interval '10 seconds'
                 WHERE submission_id=%s""",
                 (sub_id,),
             )
@@ -254,24 +288,39 @@ class DurableGpuScheduler:
     def _finish_runs(self, db, row: dict, reply: dict) -> tuple[str, str | None]:
         from libkernelbot.background_submission_manager import _ranked_completion_status
 
-        results = self.launcher.results(reply)
+        try:
+            results = self.launcher.results(reply)
+        except (KeyError, TypeError, ValueError):
+            logger.exception("Malformed terminal receipt for submission %s", row["submission_id"])
+            return "failed", "Executor returned an invalid terminal receipt"
         mode = SubmissionMode(row["mode"])
         expected = 2 if mode == SubmissionMode.LEADERBOARD else 1
         if len(results) != expected:
             return "failed", "Executor returned an incomplete set of validation passes"
         status, error = _ranked_completion_status(mode, [row["runner"]], results)
         task = LeaderboardTask.from_dict(row["scoring_task"])
-        for phase, result in enumerate(results):
-            if not result.success:
-                continue
-            score = None
-            if status == "succeeded" and "leaderboard" in result.runs:
-                score = compute_score(
+        try:
+            scores = [
+                compute_score(
                     result,
                     task,
                     row["submission_id"],
                     self.backend.score_providers.get(task.score_provider),
                 )
+                if status == "succeeded" and "leaderboard" in result.runs
+                else None
+                for result in results
+            ]
+        except (ValueError, KeyError, ArithmeticError, TypeError, KernelBotError):
+            logger.exception("Invalid scoring receipt for submission %s", row["submission_id"])
+            status, error, scores = (
+                "failed",
+                "Executor returned an invalid scoring receipt",
+                [None] * len(results),
+            )
+        for phase, (result, score) in enumerate(zip(results, scores, strict=True)):
+            if not result.success:
+                continue
             for name, value in result.runs.items():
                 if value.run is not None:
                     db.create_submission_run(
@@ -303,13 +352,20 @@ class DurableGpuScheduler:
                 return
             sub_id = work.submission_id
             state = reply["state"]
+            if (
+                reply.get("attempt_id", work.attempt_id) != work.attempt_id
+                or reply.get("host", work.host) != work.host
+            ):
+                logger.error("Wrong host or attempt in executor reply for %s", work.attempt_id)
+                reply, state = {}, "reconciling"
             if state == "unresolved":
                 state = "reconciling"
             acquired = reply.get("acquired_at")
             if acquired is not None and row["acquired_at"] is None:
                 cur.execute(
                     """UPDATE leaderboard.gpu_job SET
-                    queue_seconds=queue_seconds+GREATEST(0,EXTRACT(epoch FROM to_timestamp(%s)-wait_since)),
+                    queue_seconds=queue_seconds+GREATEST(0,
+                        EXTRACT(epoch FROM to_timestamp(%s)-wait_since)),
                     wait_since=NULL WHERE submission_id=%s""",
                     (acquired, sub_id),
                 )
@@ -321,8 +377,10 @@ class DurableGpuScheduler:
                 if k in evidence
             }
             cur.execute(
-                """UPDATE leaderboard.gpu_attempt SET state=%s, acquired_at=COALESCE(acquired_at,to_timestamp(%s)),
-                gpu_uuid=COALESCE(gpu_uuid,%s),gpu_index=COALESCE(gpu_index,%s),clock_evidence=COALESCE(%s,clock_evidence)
+                """UPDATE leaderboard.gpu_attempt SET state=%s,
+                acquired_at=COALESCE(acquired_at,to_timestamp(%s)),
+                gpu_uuid=COALESCE(gpu_uuid,%s),gpu_index=COALESCE(gpu_index,%s),
+                clock_evidence=COALESCE(%s,clock_evidence)
                 WHERE id=%s""",
                 (
                     state,
@@ -338,12 +396,14 @@ class DurableGpuScheduler:
             else:
                 gpu_seconds = max(0, float(reply.get("gpu_seconds") or 0))
                 cur.execute(
-                    """UPDATE leaderboard.gpu_attempt SET finished_at=clock_timestamp(),gpu_seconds=%s,
+                    """UPDATE leaderboard.gpu_attempt SET
+                              finished_at=COALESCE(to_timestamp(%s),clock_timestamp()),gpu_seconds=%s,
                               receipt=%s WHERE id=%s""",
-                    (gpu_seconds, Json(reply), work.attempt_id),
+                    (reply.get("finished_at"), gpu_seconds, Json(reply), work.attempt_id),
                 )
                 cur.execute(
-                    "UPDATE leaderboard.gpu_job SET gpu_seconds=gpu_seconds+%s WHERE submission_id=%s",
+                    """UPDATE leaderboard.gpu_job SET gpu_seconds=gpu_seconds+%s
+                       WHERE submission_id=%s""",
                     (gpu_seconds, sub_id),
                 )
                 if row["cancel_requested"] or state == "cancelled":
@@ -351,7 +411,8 @@ class DurableGpuScheduler:
                     self._publish_state(db, sub_id, final, terminal=True)
                 elif state in ("busy", "absent", "contended"):
                     cur.execute(
-                        """UPDATE leaderboard.gpu_job SET attempt_id=NULL,wait_since=COALESCE(wait_since,clock_timestamp())
+                        """UPDATE leaderboard.gpu_job SET attempt_id=NULL,
+                                   wait_since=COALESCE(wait_since,clock_timestamp())
                                    WHERE submission_id=%s""",
                         (sub_id,),
                     )
