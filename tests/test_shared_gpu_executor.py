@@ -9,6 +9,8 @@ import hashlib
 import json
 import os
 import signal
+import socketserver
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,6 +33,9 @@ def evaluate_fixture(directory, phase, placement):
     (root / placement["attempt_id"] / "pid").write_text(str(os.getpid()))
     with (root / placement["attempt_id"] / "journal").open("a") as journal:
         journal.write(json.dumps([phase["phase"], phase["seed"], placement["gpu_uuid"]]) + "\n")
+    if "deadline_boot_ns" in placement:
+        with (root / placement["attempt_id"] / "deadlines").open("a") as journal:
+            journal.write(f"{placement['deadline_boot_ns']}\n")
     if "hold" in phase:
         while not (root / phase["hold"]).exists():
             if Path(placement["cancel_path"]).exists():
@@ -141,6 +146,20 @@ def test_agent_lock_and_fenced_status(make_executor):
         assert rpc(executor, "claim", op, request_for("one"))["state"] == state
 
 
+@pytest.mark.parametrize("suffix", ["scheduler-owner", "watchdog-scope", "watchdog-maintenance"])
+def test_persistent_device_holds_block_ranked_acquisition(make_executor, suffix):
+    executor = make_executor()
+    key = hashlib.sha256(GPU.encode()).hexdigest()
+    lock = executor.lock_dir / f"{key}.lock"
+    lock.touch(mode=0o444)
+    marker = executor.lock_dir / f"{key}.{suffix}"
+    marker.touch()
+    assert rpc(executor, "claim", "held", request_for("one"))["state"] == "busy"
+    marker.unlink()
+    assert rpc(executor, "claim", "released", request_for("one"))["state"] == "running"
+    assert terminal(executor, "released")["state"] == "completed"
+
+
 def test_telemetry_and_deadline(make_executor):
     def unavailable(uuid):
         raise ValueError("GPU telemetry unavailable")
@@ -189,6 +208,86 @@ def test_active_cancellation_and_reuse(make_executor):
     assert terminal(executor)["state"] == "cancelled"
     assert rpc(executor, "claim", "retry", request_for("one"))["state"] == "running"
     assert terminal(executor, "retry")["state"] == "completed"
+
+
+def watchdog_fixture_handler(expected, budget, observed):
+    class Watchdog(socketserver.StreamRequestHandler):
+        def handle(self):
+            envelope = json.loads(self.rfile.readline())
+            operation, params = envelope["operation"], envelope["params"]
+            observed[operation] = params
+            result = {"verdict": observed.get("verdict")}
+            if operation == "start":
+                result["release"] = True
+                if expected == "timed_out":
+                    def timeout():
+                        observed["verdict"] = "time_limit_exceeded"
+                        os.kill(params["target"]["pid"], signal.SIGTERM)
+
+                    timer = threading.Timer(budget, timeout)
+                    timer.daemon = True
+                    timer.start()
+            elif operation == "cancel":
+                observed["verdict"] = result["verdict"] = "cancelled"
+                os.kill(observed["start"]["target"]["pid"], signal.SIGTERM)
+            elif operation == "complete" and result["verdict"] is None:
+                verdict = "success" if params["exit_code"] == 0 else "failure"
+                observed["verdict"] = result["verdict"] = verdict
+            reply = {"version": 1, "ok": True, "result": result}
+            self.wfile.write(json.dumps(reply).encode() + b"\n")
+    return Watchdog
+
+
+@pytest.mark.parametrize("expected", ["completed", "timed_out", "cancelled", "contended"])
+def test_ranked_attempt_uses_one_host_clock(tmp_path, expected):
+    """Freeze the chosen profile and consume the host verdict before returning results."""
+    socket_path = tmp_path / "host"
+    budget = 0.8 if expected == "timed_out" else 20
+    observed = {}
+    handler = watchdog_fixture_handler(expected, budget, observed)
+    with socketserver.UnixStreamServer(str(socket_path), handler) as host:
+        thread = threading.Thread(target=host.serve_forever)
+        thread.start()
+        try:
+            baseline = {"utilization": 0, "used_mib": 2, "compute_pids": []}
+            executor = GpuExecutor(
+                "one", tmp_path / "state", tmp_path / "locks", [GPU],
+                functools.partial(evaluate_fixture, str(tmp_path)),
+                probe=lambda device: (5, True, baseline),
+                watchdog_socket=socket_path,
+            )
+            req = request_for("one", hold=expected in {"timed_out", "cancelled"})
+            req["execution_timeout_seconds"] = budget
+            req["watchdog_profiles"] = {
+                "one": {"revision": "archived", "name": "ranked", "wall_time_s": budget}
+            }
+            for phase in req["passes"]:
+                phase["run_id"] = "campaign"
+            if expected == "contended":
+                req["passes"][1]["contended"] = True
+            claimed = rpc(executor, "claim", request=req)
+            assert claimed["state"] == "running"
+            if expected == "cancelled":
+                child = tmp_path / "job" / "pid"
+                end = time.monotonic() + 3
+                while not child.exists() and time.monotonic() < end:
+                    time.sleep(0.01)
+                assert child.exists()
+                rpc(executor, "cancel")
+            receipt = terminal(executor)
+            assert receipt["state"] == expected
+            assert ("results" in receipt) == (expected == "completed")
+            assert rpc(executor, "claim", request=req) == receipt
+            assert observed["admit"]["policy_revision"] == "archived"
+            assert observed["admit"]["campaign"] == "campaign"
+            assert observed["start"]["idle_baseline"] == baseline
+            assert observed["start"]["manual_completion"] is True
+            deadlines = (tmp_path / "job" / "deadlines").read_text().splitlines()
+            assert {int(value) for value in deadlines} == {claimed["deadline_boot_ns"]}
+            assert len(deadlines) == (2 if expected in {"completed", "contended"} else 1)
+        finally:
+            host.shutdown()
+            thread.join()
 
 
 def test_unserializable_native_result_releases_device(make_executor):

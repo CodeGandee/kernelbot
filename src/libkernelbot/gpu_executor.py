@@ -24,9 +24,11 @@ from pathlib import Path
 from typing import Any
 
 from libkernelbot.run_eval import FullResult
+from libkernelbot.watchdog import boot_time_ns, process_start_ticks
+from libkernelbot.watchdog import request as watchdog_request
 
 Json = dict[str, Any]
-GpuProbe = Callable[[str], tuple[int, bool]]
+GpuProbe = Callable[[str], tuple[int, bool] | tuple[int, bool, Json]]
 EvaluatePass = Callable[[Json, Json], FullResult]
 _GPU_UUID = re.compile(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _ATTEMPT = re.compile(r"[A-Za-z0-9_-]{1,128}")
@@ -40,7 +42,7 @@ class CleanupUncertain(DeviceContention):
     """The evaluation stopped but the device needs operator attention before reuse."""
 
 
-def _gpu_probe(device: str) -> tuple[int, bool]:
+def _gpu_probe(device: str) -> tuple[int, bool, Json]:
     """Read host index and instantaneous eligibility directly from the local driver."""
     command = ["nvidia-smi", "--id", device, "--format=csv,noheader,nounits"]
     row = (
@@ -60,9 +62,11 @@ def _gpu_probe(device: str) -> tuple[int, bool]:
         text=True,
         timeout=5,
     ).strip()
-    return int(index), pids in {"", "No running processes found"} and int(usage) == 0 and int(
-        memory
-    ) <= 4
+    compute_pids = (
+        [] if pids in {"", "No running processes found"} else list(map(int, pids.splitlines()))
+    )
+    baseline = {"utilization": int(usage), "used_mib": int(memory), "compute_pids": compute_pids}
+    return int(index), not compute_pids and int(usage) == 0 and int(memory) <= 4, baseline
 
 
 def _json_default(value: object) -> object:
@@ -134,6 +138,17 @@ def _source_revision() -> str | None:
         return None
 
 
+@dataclasses.dataclass(frozen=True)
+class _Lease:
+    device: str
+    index: int
+    acquired_at: float
+    boot_ns: int
+    idle_baseline: Json | None
+    marker: Path
+    descriptor: int
+
+
 class GpuExecutor:
     """Claim only qualified local GPUs and persist idempotent host responses.
 
@@ -148,6 +163,8 @@ class GpuExecutor:
         cancellation file/deadline, clean up its own processes and restore clocks.
     probe
         Local telemetry provider returning the host index and idle verdict.
+    watchdog_socket
+        Host-private endpoint for independently enforced ranked attempts.
     """
 
     def __init__(
@@ -159,6 +176,7 @@ class GpuExecutor:
         evaluate_pass: EvaluatePass,
         *,
         probe: GpuProbe = _gpu_probe,
+        watchdog_socket: str | Path | None = None,
     ) -> None:
         if not host or any(not _GPU_UUID.fullmatch(uuid) for uuid in devices):
             raise ValueError("Configured host and physical GPU UUIDs are required")
@@ -168,6 +186,7 @@ class GpuExecutor:
         self.devices = list(dict.fromkeys(devices))
         self.plugin = _plugin(evaluate_pass)
         self.probe = probe
+        self.watchdog_socket = Path(watchdog_socket) if watchdog_socket else None
         self.revision = _source_revision()
         self.state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         self.lock_dir.mkdir(parents=True, exist_ok=True)
@@ -205,21 +224,31 @@ class GpuExecutor:
             _write(status_path, record)
             return record
 
-    @staticmethod
-    def _existing(root: Path, op: str) -> Json:
+    def _existing(self, root: Path, op: str) -> Json:
         status_path = root / "status.json"
         record = json.loads(status_path.read_text())
-        if record["state"] != "running":
+        if record["state"] not in {"running", "unresolved"}:
             return record
+        spec = json.loads((root / "input.json").read_text())
+        watch = spec["placement"].get("watchdog")
+        cancellation = None
+        if watch and op == "cancel":
+            cancellation = _watchdog(watch, "cancel")
         # A dead supervisor cannot finish its receipt. Its container may still exist.
         with (root / "supervisor.lock").open("a") as supervisor:
             try:
                 fcntl.flock(supervisor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                if op == "cancel":
+                if op == "cancel" and (not watch or cancellation.get("verdict") == "cancelled"):
                     (root / "cancel").touch(mode=0o600)
             else:
-                record.update(state="unresolved", error="Executor cleanup requires reconciliation")
+                if watch:
+                    receipt = cancellation or _watchdog(watch, "receipt")
+                    record = _recover_host_receipt(root, spec, record, receipt)
+                if record["state"] in {"running", "unresolved"}:
+                    record.update(
+                        state="unresolved", error="Executor cleanup requires reconciliation"
+                    )
                 _write(status_path, record)
         return record
 
@@ -236,45 +265,84 @@ class GpuExecutor:
                 continue
             key = hashlib.sha256(device.encode()).hexdigest()
             marker = self.lock_dir / f"{key}.scheduler-owner"
-            with (self.lock_dir / f"{key}.lock").open("a") as lease:
+            descriptor = os.open(
+                self.lock_dir / f"{key}.lock",
+                os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW,
+                0o666,
+            )
+            with os.fdopen(descriptor, "rb") as lease:
                 try:
                     fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     continue
-                if marker.exists():
+                if any(
+                    os.path.lexists(self.lock_dir / f"{key}.{suffix}")
+                    for suffix in (
+                        "scheduler-owner", "watchdog-maintenance", "watchdog-scope"
+                    )
+                ):
                     continue
                 try:
-                    index, idle = self.probe(device)
+                    index, idle, *baseline = self.probe(device)
                 except (ValueError, OSError, subprocess.SubprocessError):
                     continue
                 acquired = time.time()
+                acquired_boot_ns = boot_time_ns()
                 if not idle or acquired >= queue_deadline:
                     continue
-                return self._start(
-                    root, identity, request, index, device, acquired, budget, marker, lease.fileno()
+                grant = _Lease(
+                    device, index, acquired, acquired_boot_ns,
+                    baseline[0] if baseline else None, marker, lease.fileno(),
                 )
+                watchdog = self._register_watchdog(identity, request, grant, budget)
+                return self._start(root, identity, request, grant, budget, watchdog)
         return None
+
+    def _register_watchdog(
+        self, identity: Json, request: Json, lease: _Lease, budget: float
+    ) -> Json | None:
+        if self.watchdog_socket is None:
+            return None
+        profile = request["watchdog_profiles"][self.host]
+        if profile["wall_time_s"] != budget:
+            raise ValueError("Watchdog policy differs from the admitted execution budget")
+        if lease.idle_baseline is None:
+            raise ValueError("Supervised leases require host idle baseline telemetry")
+        watchdog = {
+            "socket": str(self.watchdog_socket),
+            "job_id": "kernelbot-" + identity["attempt_id"],
+            "generation": identity["attempt_id"],
+        }
+        _watchdog(
+            watchdog,
+            "admit",
+            policy=profile["name"],
+            policy_revision=profile["revision"],
+            gpu_uuid=lease.device,
+            campaign=request["passes"][0]["run_id"],
+        )
+        return watchdog
 
     def _start(
         self,
         root: Path,
         identity: Json,
         request: Json,
-        index: int,
-        device: str,
-        acquired: float,
+        lease: _Lease,
         budget: float,
-        marker: Path,
-        lease_fd: int,
+        watchdog: Json | None,
     ) -> Json:
         placement = {
             **identity,
-            "gpu_uuid": device,
-            "gpu_index": index,
-            "acquired_at": acquired,
-            "deadline": acquired + budget,
+            "gpu_uuid": lease.device,
+            "gpu_index": lease.index,
+            "acquired_at": lease.acquired_at,
+            "deadline": lease.acquired_at + budget,
             "cancel_path": str(root / "cancel"),
         }
+        if watchdog:
+            placement["watchdog"] = watchdog
+            placement["deadline_boot_ns"] = lease.boot_ns + round(budget * 1_000_000_000)
         # A single launch handoff. The supervisor inherits this exact flock;
         # it outlives both the dispatcher's RPC and the broker that spawned it.
         _write(
@@ -282,14 +350,16 @@ class GpuExecutor:
             {
                 "passes": request["passes"],
                 "plugin": self.plugin,
-                "marker": str(marker),
+                "marker": str(lease.marker),
                 "placement": placement,
             },
         )
-        _write(marker, {**identity, "state_dir": str(root)})
+        _write(lease.marker, {**identity, "state_dir": str(root)})
         record = {**placement, "state": "running"}
         record.pop("cancel_path")
+        record.pop("watchdog", None)
         _write(root / "status.json", record)
+        process: subprocess.Popen[bytes] | None = None
         try:
             with (
                 (root / "worker.log").open("ab") as log,
@@ -302,23 +372,98 @@ class GpuExecutor:
                         "-m",
                         "libkernelbot.gpu_executor",
                         str(root),
-                        str(lease_fd),
+                        str(lease.descriptor),
                     ],
                     env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
-                    pass_fds=(lease_fd, supervisor.fileno()),
+                    pass_fds=(lease.descriptor, supervisor.fileno()),
                     start_new_session=True,
-                    stdin=subprocess.DEVNULL,
+                    stdin=subprocess.PIPE if watchdog else subprocess.DEVNULL,
                     stdout=log,
                     stderr=log,
                 )
-        except OSError as exc:
-            marker.unlink()
-            record.update(state="failed", error=str(exc), finished_at=time.time())
+                if watchdog:
+                    assert process.stdin is not None
+                    with process.stdin as gate:
+                        armed = _watchdog(
+                            watchdog,
+                            "start",
+                            fds=(lease.descriptor,),
+                            target={
+                                "kind": "cgroup",
+                                "pid": process.pid,
+                                "start_ticks": process_start_ticks(process.pid),
+                            },
+                            lease_boot_ns=lease.boot_ns,
+                            idle_baseline=lease.idle_baseline,
+                            lock_dir=str(self.lock_dir),
+                            manual_completion=True,
+                        )
+                        if not armed.get("release"):
+                            _apply_host_verdict(record, armed)
+                            raise RuntimeError("Watchdog deadline elapsed before release")
+                        gate.write(b"1")
+        except (OSError, ValueError, RuntimeError) as exc:
+            try:
+                if process:
+                    process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                record["cleanup_uncertain"] = True
+                threading.Thread(target=process.wait, daemon=True).start()
+            else:
+                lease.marker.unlink()
+            if record["state"] == "running":
+                record["state"] = "failed"
+            record.update(error=str(exc), finished_at=time.time())
             _write(root / "status.json", record)
         else:
             # Reap this child during normal service; it remains independent on crash.
             threading.Thread(target=process.wait, daemon=True).start()
         return record
+
+
+def _watchdog(
+    watchdog: Json, action: str, *, fds: tuple[int, ...] = (), **params: object
+) -> Json:
+    return watchdog_request(
+        watchdog["socket"], action, fds=fds, job_id=watchdog["job_id"],
+        generation=watchdog["generation"], **params,
+    )
+
+
+def _recover_host_receipt(root: Path, spec: Json, record: Json, receipt: Json) -> Json:
+    draft = root / "native-draft.json"
+    if receipt.get("verdict") in {"success", "failure"} and draft.is_file():
+        record = json.loads(draft.read_text())
+        marker = Path(spec["marker"])
+        if (
+            not record.get("cleanup_uncertain")
+            and marker.is_file()
+            and json.loads(marker.read_text())["attempt_id"] == record["attempt_id"]
+        ):
+            marker.unlink()
+    _apply_host_verdict(record, receipt)
+    return record
+
+
+def _apply_host_verdict(record: Json, receipt: Json) -> None:
+    record["host_receipt"] = {
+        key: receipt[key]
+        for key in (
+            "job_id", "generation", "verdict", "deadline_boot_ns", "deadline_at",
+            "exit_reason", "stop_requested_at", "exit_at", "cleanup", "cleanup_error", "revision",
+        )
+        if key in receipt
+    }
+    match receipt.get("verdict"):
+        case "time_limit_exceeded":
+            record.update(state="timed_out", error="Host watchdog deadline reached")
+            record.pop("results", None)
+        case "cancelled":
+            record.update(state="cancelled")
+            record.pop("results", None)
+        case "infrastructure_error":
+            record.update(state="failed", error="Host watchdog lost execution evidence")
+            record.pop("results", None)
 
 
 def _clock_evidence(result: FullResult) -> Json:
@@ -336,12 +481,15 @@ def _clock_evidence(result: FullResult) -> Json:
 
 def _run_passes(root: Path, spec: Json, placement: Json, record: Json) -> None:
     results = []
+    watchdog = placement.get("watchdog")
     plugin = spec["plugin"]
     evaluator = getattr(importlib.import_module(plugin["module"]), plugin["name"])
     for phase in spec["passes"]:
         if (root / "cancel").exists():
             raise InterruptedError("Submission cancelled")
-        if time.time() >= placement["deadline"]:
+        if watchdog and boot_time_ns() >= placement["deadline_boot_ns"]:
+            raise TimeoutError("Host execution deadline expired")
+        if not watchdog and time.time() >= placement["deadline"]:
             raise TimeoutError("Execution deadline expired")
         result = evaluator(*plugin["args"], phase, dict(placement), **plugin["kwargs"])
         if not isinstance(result, FullResult):
@@ -350,9 +498,56 @@ def _run_passes(root: Path, spec: Json, placement: Json, record: Json) -> None:
         clocks = _clock_evidence(result)
         if clocks:
             record.setdefault("clock_evidence", {})[phase["phase"]] = clocks
-    if time.time() >= placement["deadline"]:
+    if not watchdog and time.time() >= placement["deadline"]:
         raise TimeoutError("Execution deadline expired")
     record.update(state="completed", results=results)
+
+
+def _complete_watchdog(root: Path, watchdog: Json, record: Json, cleanup_known: bool) -> None:
+    record["cleanup_uncertain"] = not cleanup_known
+    try:
+        _write(root / "native-draft.json", record)
+    except (TypeError, ValueError) as exc:
+        _invalid_result(record, exc)
+        _write(root / "native-draft.json", record)
+    completed = record["state"] == "completed" and all(
+        result["success"] for result in record["results"]
+    )
+    receipt = _watchdog(
+        watchdog, "complete",
+        exit_code=int(not completed), cleanup_required=not cleanup_known,
+    )
+    _apply_host_verdict(record, receipt)
+
+
+def _invalid_result(record: Json, error: Exception) -> None:
+    # A native plugin can return non-finite timings or unsupported metadata.
+    record.pop("results", None)
+    record.pop("clock_evidence", None)
+    if record["state"] == "completed":
+        record["state"] = "failed"
+    record["error"] = f"Invalid native evaluator receipt: {error}"
+
+
+def _publish_receipt(
+    root: Path, spec: Json, record: Json, cleanup_known: bool, legacy: bool,
+) -> None:
+    marker = Path(spec["marker"])
+    with _locked(root / "protocol.lock"):
+        if legacy and (root / "cancel").exists():
+            record.pop("results", None)
+            record["state"] = "cancelled"
+        try:
+            _write(root / "status.json", record)
+        except (TypeError, ValueError) as exc:
+            _invalid_result(record, exc)
+            _write(root / "status.json", record)
+        if cleanup_known:
+            marker.unlink()
+        else:
+            _write(
+                marker, {**spec["placement"], "reason": record.get("error", "cleanup uncertain")}
+            )
 
 
 def _supervise(root: Path, lease_fd: int) -> None:
@@ -360,7 +555,9 @@ def _supervise(root: Path, lease_fd: int) -> None:
     os.fstat(lease_fd)
     spec = json.loads((root / "input.json").read_text())
     placement = spec["placement"]
-    marker = Path(spec["marker"])
+    watchdog = placement.get("watchdog")
+    if watchdog and sys.stdin.buffer.read(1) != b"1":
+        return
     record = json.loads((root / "status.json").read_text())
     cleanup_known = True
 
@@ -370,10 +567,11 @@ def _supervise(root: Path, lease_fd: int) -> None:
     signal.signal(signal.SIGTERM, interrupt)
     signal.signal(signal.SIGALRM, interrupt)
     try:
-        remaining = placement["deadline"] - time.time()
-        if remaining <= 0:
-            raise TimeoutError("Execution deadline expired before evaluator startup")
-        signal.setitimer(signal.ITIMER_REAL, remaining)
+        if not watchdog:
+            remaining = placement["deadline"] - time.time()
+            if remaining <= 0:
+                raise TimeoutError("Execution deadline expired before evaluator startup")
+            signal.setitimer(signal.ITIMER_REAL, remaining)
         _run_passes(root, spec, placement, record)
     except CleanupUncertain as exc:
         cleanup_known = False
@@ -387,25 +585,15 @@ def _supervise(root: Path, lease_fd: int) -> None:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         record["finished_at"] = time.time()
         record["gpu_seconds"] = record["finished_at"] - record["acquired_at"]
-        with _locked(root / "protocol.lock"):
-            if (root / "cancel").exists():
-                record.pop("results", None)
-                record["state"] = "cancelled"
+        if watchdog:
             try:
-                _write(root / "status.json", record)
-            except (TypeError, ValueError) as exc:
-                # An evaluator may emit non-finite timings or unsupported metadata.
-                # Publish a recoverable failure and still release the cleaned device.
+                _complete_watchdog(root, watchdog, record, cleanup_known)
+            except (OSError, ValueError, RuntimeError) as exc:
+                # No score can be published without an authoritative terminal decision.
                 record.pop("results", None)
-                record.pop("clock_evidence", None)
-                if record["state"] == "completed":
-                    record["state"] = "failed"
-                record["error"] = f"Invalid native evaluator receipt: {exc}"
-                _write(root / "status.json", record)
-            if cleanup_known:
-                marker.unlink()
-            else:
-                _write(marker, {**placement, "reason": record.get("error", "cleanup uncertain")})
+                record.update(state="unresolved", error=f"Lost host verdict: {exc}")
+                cleanup_known = False
+        _publish_receipt(root, spec, record, cleanup_known, legacy=not watchdog)
         os.close(lease_fd)
 
 

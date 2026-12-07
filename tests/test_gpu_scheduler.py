@@ -180,6 +180,29 @@ async def test_busy_partition_recovery_and_finalization(fixture, private_pass):
         assert record["scheduling"]["gpu_seconds"] == 2
 
 
+@pytest.mark.asyncio
+async def test_host_timeout_fences_duplicate_late_scoring_callback(fixture):
+    scheduler, executor, request, db = fixture
+    submission, _, _ = scheduler.accept(request, SubmissionMode.LEADERBOARD)
+    dispatch = scheduler._take()
+    await scheduler._step(dispatch)
+    original = executor.states[dispatch.attempt_id]
+    scheduler._record(dispatch, {
+        **original,
+        "state": "timed_out",
+        "gpu_seconds": 2,
+        "host_receipt": {"verdict": "time_limit_exceeded"},
+    })
+    for _ in range(2):
+        scheduler._record(dispatch, {**original, "state": "completed"})
+    with db:
+        record = db.get_submission_by_id(submission)
+        assert record["job_status"] == "timed_out"
+        assert not record["runs"]
+        assert record["scheduling"]["gpu_seconds"] == 2
+        assert record["scheduling"]["queue_seconds"] >= 0
+
+
 @pytest.mark.parametrize("cancel", [True, False])
 def test_cancel_and_expire(fixture, cancel):
     scheduler, _, req, db = fixture

@@ -406,7 +406,11 @@ class DurableGpuScheduler:
                        WHERE submission_id=%s""",
                     (gpu_seconds, sub_id),
                 )
-                if row["cancel_requested"] or state == "cancelled":
+                if state == "cancelled" or (
+                    row["cancel_requested"]
+                    and reply.get("host_receipt", {}).get("verdict")
+                    not in {"success", "failure", "time_limit_exceeded"}
+                ):
                     final = "cancelled" if row["cancel_requested"] else "timed_out"
                     self._publish_state(db, sub_id, final, terminal=True)
                 elif state in ("busy", "absent", "contended"):
