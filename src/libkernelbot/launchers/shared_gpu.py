@@ -59,6 +59,8 @@ class SharedGpuLauncher(Launcher):
         Deployment callback freezing the placement constraints and ordered inputs.
     fallback
         Optional legacy launcher serving unscheduled diagnostic runs.
+    booking_hosts
+        Executor names with host-local GPU booking enabled.
     """
 
     def __init__(
@@ -67,6 +69,8 @@ class SharedGpuLauncher(Launcher):
         hosts: Mapping[str, Rpc],
         prepare_passes: Prepare,
         fallback: Launcher | None = None,
+        *,
+        booking_hosts: tuple[str, ...] = (),
     ) -> None:
         gpu = get_gpu_by_name(gpu_name)
         if gpu is None or not hosts:
@@ -75,6 +79,9 @@ class SharedGpuLauncher(Launcher):
         self.gpus = [gpu]
         self.gpu_name = gpu_name
         self.hosts = dict(hosts)
+        if not set(booking_hosts).issubset(self.hosts):
+            raise ValueError("Booking hosts must belong to configured executors")
+        self.booking_hosts = booking_hosts
         self._prepare = prepare_passes
         self._fallback = fallback
 
@@ -137,6 +144,14 @@ class SharedGpuLauncher(Launcher):
     async def cancel(self, host: str, attempt_id: str) -> Json:
         """Request cancellation or fence an attempt that has not started."""
         return await asyncio.to_thread(self.hosts[host], {"op": "cancel", "attempt_id": attempt_id})
+
+    async def recheck_bookings(self, host: str, demand: list[list[str]]) -> Json | None:
+        """Recheck bookings for an enabled executor using eligible jobs' UUID lists."""
+        if host not in self.booking_hosts:
+            raise ValueError("GPU bookings are disabled for this executor")
+        return await asyncio.to_thread(
+            self.hosts[host], {"op": "booking_recheck", "host": host, "demand": demand}
+        )
 
     @staticmethod
     def results(receipt: Json) -> list[FullResult]:

@@ -454,8 +454,50 @@ class DurableGpuScheduler:
             reply = {"state": "reconciling"}
         self._record(work, reply)
 
+    def _booking_demand(self, hosts: tuple[str, ...]) -> dict[str, list[list[str]]]:
+        demand: dict[str, list[list[str]]] = {host: [] for host in hosts}
+        with self.db as db:
+            db.cursor.execute(
+                """SELECT j.request FROM leaderboard.gpu_job j
+                LEFT JOIN leaderboard.gpu_attempt a ON a.id=j.attempt_id
+                WHERE j.scope=%s AND j.next_poll IS NOT NULL
+                  AND j.state IN ('waiting_for_gpu', 'claiming', 'reconciling')
+                  AND a.acquired_at IS NULL
+                  AND NOT j.cancel_requested AND j.queue_deadline > clock_timestamp()
+                ORDER BY j.wait_since, j.submission_id""",
+                (self.scope,),
+            )
+            for (request,) in db.cursor.fetchall():
+                for host in hosts:
+                    devices = request["devices"].get(host)
+                    if devices:
+                        demand[host].append(devices)
+        return demand
+
+    async def _recheck_bookings(self, hosts: tuple[str, ...]) -> None:
+        demand = self._booking_demand(hosts)
+        for host, devices in demand.items():
+            try:
+                await self.launcher.recheck_bookings(host, devices)
+            except Exception:
+                logger.exception("GPU booking recheck failed on %s", host)
+
+    async def _serve_booking_rechecks(self, hosts: tuple[str, ...]) -> None:
+        while True:
+            started = time.monotonic()
+            try:
+                await self._recheck_bookings(hosts)
+            except Exception:
+                logger.exception("Could not read eligible GPU booking demand")
+            await asyncio.sleep(max(0, self.interval - (time.monotonic() - started)))
+
     async def _serve(self) -> None:
         pending: set[asyncio.Task] = set()
+        booking_hosts = tuple(getattr(self.launcher, "booking_hosts", ()))
+        recheck = (
+            asyncio.create_task(self._serve_booking_rechecks(booking_hosts))
+            if booking_hosts else None
+        )
         try:
             while True:
                 try:
@@ -477,3 +519,6 @@ class DurableGpuScheduler:
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
+            if recheck is not None:
+                recheck.cancel()
+                await asyncio.gather(recheck, return_exceptions=True)

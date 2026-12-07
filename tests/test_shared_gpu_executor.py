@@ -358,3 +358,167 @@ async def test_unavailable_host_before_and_after_claim():
     with pytest.raises(OSError, match="connection dropped"):
         await launcher.claim("one", "second", request_for("one"))
     assert calls == ["health", "health", "claim"]
+
+
+@pytest.fixture
+def booking_executor(tmp_path, monkeypatch):
+    from libkernelbot import gpu_idle_vram
+
+    owners = {}
+    foreign = set()
+    stop_times = []
+    pid = 1
+
+    def start(device, mib, record):
+        nonlocal pid
+        pid += 1
+        evidence = {
+            "uuid": device, "mib": mib, "pid": pid, "boot_id": "boot", "start_ticks": 1,
+            "confirmed": False,
+        }
+        record(evidence)
+        owners[device] = {**evidence, "confirmed": True}
+        return owners[device]
+
+    def stop(device, owner):
+        if owners.get(device) == owner:
+            owners.pop(device)
+            stop_times.append(time.time())
+        return device not in owners
+
+    def inspect(device, owner):
+        if owners.get(device) == owner:
+            return "ready"
+        return "absent" if device not in owners else "uncertain"
+
+    monkeypatch.setattr(gpu_idle_vram, "start", start)
+    monkeypatch.setattr(gpu_idle_vram, "stop", stop)
+    monkeypatch.setattr(gpu_idle_vram, "inspect", inspect)
+
+    def make():
+        return GpuExecutor(
+            "one",
+            tmp_path / "state",
+            tmp_path / "locks",
+            [GPU, GPU2],
+            functools.partial(evaluate_fixture, str(tmp_path)),
+            probe=lambda device: (5, device not in owners and device not in foreign),
+            booking_enabled=True,
+        )
+
+    return make, owners, foreign, stop_times
+
+
+def stage_booking_policy(executor, **updates):
+    revision = executor.booking_policy()["desired_revision"]
+    return executor.booking_policy({
+        "expected_revision": revision, "limit": 2, "eligible_gpu_uuids": [GPU, GPU2], **updates,
+    })
+
+
+def booking_states(snapshot):
+    return {row["gpu_uuid"]: row["state"] for row in snapshot["bookings"]}
+
+
+def test_booking_recheck_uses_demand_and_skips_foreign_work(booking_executor):
+    make, owners, foreign, _ = booking_executor
+    executor = make()
+    stage_booking_policy(executor)
+    assert executor.gpu_bookings() is None
+    assert booking_states(executor.recheck_bookings([])) == {}
+    foreign.add(GPU)
+    assert booking_states(executor.recheck_bookings([[GPU, GPU2]])) == {GPU2: "booked"}
+    assert foreign == {GPU}
+    assert owners[GPU2]["mib"] == 512
+    generation = executor.bookings.get(GPU2).generation
+
+    restarted = make()
+    assert booking_states(restarted.recheck_bookings([])) == {GPU2: "booked"}
+    assert restarted.bookings.get(GPU2).generation == generation
+    initial_pid = owners[GPU2]["pid"]
+    stage_booking_policy(restarted, idle_vram_mib=128)
+    assert owners[GPU2]["mib"] == 512
+    assert booking_states(restarted.recheck_bookings([])) == {GPU2: "booked"}
+    assert owners[GPU2]["mib"] == 128
+    assert owners[GPU2]["pid"] != initial_pid
+    stage_booking_policy(restarted, idle_retention="release")
+    assert booking_states(restarted.recheck_bookings([])) == {}
+    assert owners == {}
+
+
+def test_timed_booking_handoff_and_drain_after_restart(booking_executor, tmp_path):
+    make, owners, _, stop_times = booking_executor
+    executor = make()
+    stage_booking_policy(executor)
+    assert rpc(executor, "claim", "unbooked", request_for("one"))["state"] == "busy"
+    assert booking_states(executor.recheck_bookings([[GPU], [GPU2]])) == {
+        GPU: "booked", GPU2: "booked",
+    }
+    req = request_for("one", hold=True)
+    req2 = {**req, "devices": {"one": [GPU2]}}
+    original_probe = executor.probe
+    pending_vram_samples = {GPU, GPU2}
+
+    def delayed_vram_accounting(device):
+        if device in pending_vram_samples and device not in owners:
+            pending_vram_samples.remove(device)
+            return 5, False, {"compute_pids": [], "utilization": 0, "used_mib": 300}
+        return original_probe(device)
+
+    executor.probe = delayed_vram_accounting
+    first = rpc(executor, "claim", "a", req)
+    second = rpc(executor, "claim", "b", req2)
+    assert first["state"] == second["state"] == "running"
+    assert first["acquired_at"] >= stop_times[0]
+    assert second["acquired_at"] >= stop_times[1]
+    assert pending_vram_samples == set()
+    assert owners == {}
+
+    restarted = make()
+    stage_booking_policy(restarted, limit=1)
+    assert booking_states(restarted.recheck_bookings([])) == {GPU: "evaluating", GPU2: "draining"}
+    assert rpc(restarted, "claim", "b", req2)["deadline"] == second["deadline"]
+    assert rpc(restarted, "claim", "c", req2)["state"] == "busy"
+
+    (tmp_path / "release").touch()
+    for attempt, device in (("a", GPU), ("b", GPU2)):
+        result = terminal(restarted, attempt)
+        assert result["state"] == "completed"
+        assert result["gpu_uuid"] == device
+        phases = (tmp_path / attempt / "journal").read_text().splitlines()
+        assert [json.loads(phase)[2] for phase in phases] == [device, device]
+    for _ in range(300):
+        if booking_states(restarted.recheck_bookings([])) == {GPU: "booked"}:
+            break
+        time.sleep(0.01)
+    assert booking_states(restarted.gpu_bookings()) == {GPU: "booked"}
+    assert owners[GPU]["mib"] == 512
+    assert GPU2 not in owners
+
+    stage_booking_policy(restarted, eligible_gpu_uuids=[GPU2])
+    assert booking_states(restarted.recheck_bookings([])) == {}
+    assert owners == {}
+
+
+def test_unresolved_cleanup_withholds_booking(booking_executor):
+    make, owners, _, _ = booking_executor
+    executor = make()
+    stage_booking_policy(executor)
+    executor.recheck_bookings([[GPU]])
+    req = request_for("one")
+    req["passes"][0]["uncertain"] = True
+    assert rpc(executor, "claim", "uncertain", req)["state"] == "running"
+    assert terminal(executor, "uncertain")["state"] == "contended"
+    stage_booking_policy(executor, limit=0)
+    assert booking_states(executor.recheck_bookings([])) == {GPU: "draining"}
+    assert owners == {}
+
+
+def test_project_lease_wins_before_booking(booking_executor):
+    make, owners, _, _ = booking_executor
+    executor = make()
+    stage_booking_policy(executor)
+    with executor._device_lock(GPU) as held:
+        assert held is not None
+        assert booking_states(executor.recheck_bookings([[GPU, GPU2]])) == {GPU2: "booked"}
+    assert set(owners) == {GPU2}

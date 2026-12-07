@@ -371,3 +371,49 @@ async def test_two_coordinators_accept_same_operation_and_dispatch_once(fixture)
     assert sum(choice is not None for choice in choices) == 1
     with db:
         assert db.get_leaderboard_submission_ids(req.leaderboard) == [accepted[0][0]]
+
+
+@pytest.mark.asyncio
+async def test_booking_rechecks_use_current_durable_demand(fixture, monkeypatch):
+    import asyncio
+
+    scheduler, executor, req, db = fixture
+    host = "host-a"
+    gpu = "GPU-a"
+    prepare = executor.prepare
+    monkeypatch.setattr(executor, "prepare", lambda *args: {
+        **prepare(*args), "devices": {host: [gpu]},
+    })
+    seen = asyncio.Queue()
+
+    async def recheck(host, demand):
+        seen.put_nowait((host, demand))
+
+    monkeypatch.setattr(executor, "recheck_bookings", recheck, raising=False)
+    background = asyncio.create_task(scheduler._serve_booking_rechecks((host,)))
+    try:
+        async def expect(demand):
+            while await asyncio.wait_for(seen.get(), 2) != (host, demand):
+                pass
+
+        await expect([])
+        sub, _, _ = scheduler.accept(req, SubmissionMode.LEADERBOARD)
+        await expect([[gpu]])
+        assert scheduler.cancel_submission(sub)
+        await expect([])
+
+        context = {**req.context, "operation_id": req.context["operation_id"] + "-expiry"}
+        sub, _, _ = scheduler.accept(
+            dataclasses.replace(req, context=context), SubmissionMode.LEADERBOARD
+        )
+        await expect([[gpu]])
+        with db:
+            db.cursor.execute(
+                "UPDATE leaderboard.gpu_job SET queue_deadline=clock_timestamp() "
+                "WHERE submission_id=%s", (sub,),
+            )
+            db.connection.commit()
+        await expect([])
+    finally:
+        background.cancel()
+        await asyncio.gather(background, return_exceptions=True)
