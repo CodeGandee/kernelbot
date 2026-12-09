@@ -41,7 +41,9 @@ def request(
     message = {"version": 1, "operation": operation, "params": params}
     encoded = json.dumps(message, allow_nan=False).encode() + b"\n"
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.settimeout(15)
+        # Coordinated start may verify the grant across an arbiter restart and
+        # wait for the previous GPU scope to finish before arming the guard.
+        connection.settimeout(35 if operation == "start" and "canhazgpu_grant" in params else 15)
         connection.connect(str(path))
         sent = socket.send_fds(connection, [encoded], fds) if fds else 0
         if sent < len(encoded):

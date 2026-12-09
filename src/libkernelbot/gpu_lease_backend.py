@@ -7,6 +7,7 @@ import dataclasses
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import pwd
 import socket
@@ -28,9 +29,10 @@ StandaloneMode = Literal["pick_idle", "pinned", "booked"]
 LeaseBackendName = Literal["canhazgpu", "standalone"]
 DeviceSelection = list[str] | Literal["auto"]
 _TAKEOVER_COOLDOWN_S = 30.0
-_RPC_TIMEOUT_S = 5.0
+_RPC_TIMEOUT_S = 8.0
 _RPC_FRAME_LIMIT = 1024 * 1024
 _QUEUE_POLL_S = 0.2
+_LOG = logging.getLogger(__name__)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -173,6 +175,14 @@ class ArbiterError(RuntimeError):
     """The allocator rejected a request or returned an invalid result."""
 
 
+class ArbiterStopping(ArbiterError):
+    """The allocator daemon is temporarily unavailable during shutdown."""
+
+
+class ArbiterPoolStopping(ArbiterError):
+    """A stopping pool can no longer grant a queued request."""
+
+
 @dataclasses.dataclass
 class _PendingClaim:
     grant: str = ""
@@ -267,7 +277,14 @@ class CanhazgpuLeaseBackend:
             if reply["version"] != 1 or type(reply["ok"]) is not bool:
                 raise ValueError("Invalid response envelope")
             if not reply["ok"]:
-                raise ArbiterError(str(reply.get("error", "The arbiter rejected the operation")))
+                message = str(reply.get("error", "The arbiter rejected the operation"))
+                match message.casefold():
+                    case "service is stopping":
+                        raise ArbiterStopping(message)
+                    case "pool is stopping":
+                        raise ArbiterPoolStopping(message)
+                    case _:
+                        raise ArbiterError(message)
             return reply["result"]
         except (KeyError, TypeError, ValueError) as exc:
             raise ArbiterError("Invalid arbiter response") from exc
@@ -303,7 +320,7 @@ class CanhazgpuLeaseBackend:
                 pending.attempted = True
                 try:
                     done, lease = self._poll_claim(params, pending, eligible, queue_deadline)
-                except OSError:
+                except (OSError, ArbiterStopping):
                     # The original request ID can recover a reply lost at daemon restart.
                     done = False
                 if done:
@@ -315,12 +332,17 @@ class CanhazgpuLeaseBackend:
             # No workload has received this grant. If a reply was lost before
             # we learnt the token, cancel also unwinds an unattached grant.
             if lease is None and pending.attempted:
-                with contextlib.suppress(ArbiterError, OSError):
-                    if pending.grant:
-                        self.abort(pending.grant)
-                    else:
-                        self._call("cancel", request_id=request_id)
+                self._unwind_claim(pending, request_id)
         return None
+
+    def _unwind_claim(self, pending: _PendingClaim, request_id: str) -> None:
+        try:
+            if pending.grant:
+                self.abort(pending.grant)
+            else:
+                self._call("cancel", request_id=request_id)
+        except (ArbiterError, OSError):
+            _LOG.exception("Could not unwind coordinated GPU claim %s", request_id)
 
     def _can_continue_claim(self, queue_deadline: float) -> bool:
         return time.time() < queue_deadline and not (self.cancelled and self.cancelled())
@@ -331,13 +353,16 @@ class CanhazgpuLeaseBackend:
         remaining = queue_deadline - time.time()
         if remaining <= 0:
             return True, None
-        result = self._call("claim", timeout=min(_RPC_TIMEOUT_S, remaining), **params)
+        try:
+            result = self._call("claim", timeout=min(_RPC_TIMEOUT_S, remaining), **params)
+        except ArbiterPoolStopping:
+            return True, None
         if not isinstance(result, dict):
             raise ArbiterError("Invalid arbiter claim response")
         state = result.get("state")
         if state == "waiting":
             return False, None
-        if state in ("busy", "expired", "stopped", "cancelled"):
+        if state in ("busy", "expired", "stopped", "stopping", "pool is stopping", "cancelled"):
             return True, None
         token = result.get("grant")
         if state != "granted" or not isinstance(token, str) or not token:
@@ -388,14 +413,21 @@ class CanhazgpuLeaseBackend:
         result = self._call("heartbeat", grant=lease.grant)
         return isinstance(result, dict) and result.get("active") is True
 
-    def release(self, lease: CanhazgpuLease, *, degraded: bool) -> bool:
+    def release(self, lease: CanhazgpuLease, *, degraded: bool, timeout: float = _RPC_TIMEOUT_S) -> bool:
         """Complete a grant after evaluation cleanup."""
-        result = self._call("complete", grant=lease.grant, quality="degraded" if degraded else "good")
-        return isinstance(result, dict) and result.get("active") is True
+        result = self._call(
+            "complete", timeout=min(timeout, _RPC_TIMEOUT_S), grant=lease.grant,
+            quality="degraded" if degraded else "good",
+        )
+        if not isinstance(result, dict) or type(result.get("active")) is not bool:
+            raise ArbiterError("Invalid arbiter completion response")
+        return result["active"]
 
-    def abort(self, grant: str) -> None:
-        """Release a grant that never started a workload."""
-        self._call("abort", grant=grant)
+    def abort(self, grant: str, *, timeout: float = _RPC_TIMEOUT_S) -> None:
+        """Release an unused or exited owner's grant, idempotently."""
+        result = self._call("abort", timeout=min(timeout, _RPC_TIMEOUT_S), grant=grant)
+        if not isinstance(result, dict) or type(result.get("active")) is not bool:
+            raise ArbiterError("Invalid arbiter abort response")
 
     def report_contention(self, device: str, reason: str) -> None:
         """Put a contended device in cooldown before relinquishing the grant."""
@@ -730,12 +762,12 @@ class StandaloneLeaseBackend:
         clean = {row.gpu_uuid for row in existing if row.gpu_uuid in locked and self._attempt_cleared(row)}
         keep = self._retained_bookings(policy, existing, devices, demanded, clean)
         takeovers = self._yield_external_bookings(existing, clean)
-        if takeovers:
-            self.bookings.publish(policy, takeovers)
-            displaced = {row.gpu_uuid for row in takeovers}
-            existing = [row for row in existing if row.gpu_uuid not in displaced]
-            self._replacement_slots += len(displaced & keep)
+        displaced = {row.gpu_uuid for row in takeovers}
+        existing = [row for row in existing if row.gpu_uuid not in displaced]
         releases = self._maintain_bookings(policy, existing, locked, clean, keep)
+        if takeovers:
+            self.bookings.release_drained(takeovers)
+            self._replacement_slots += len(displaced & keep)
         self._book_waiting_devices(policy, demand, devices)
         self.bookings.publish(policy, releases)
 
@@ -744,12 +776,17 @@ class StandaloneLeaseBackend:
         releases = []
         for booking in existing:
             device, owner = booking.gpu_uuid, booking.owner
-            if (
-                device not in candidates
-                or owner is None
-                or gpu_idle_vram.inspect(device, owner) != "external"
-                or not gpu_idle_vram.stop_owned_worker(device, owner)
-            ):
+            if device not in candidates:
+                continue
+            if booking.state == "draining" and booking.reason == "External takeover" and owner is None:
+                releases.append(booking)
+                continue
+            if owner is not None:
+                if gpu_idle_vram.inspect(device, owner) != "external" or not gpu_idle_vram.stop_owned_worker(
+                    device, owner,
+                ):
+                    continue
+            elif booking.state not in {"booked", "evaluating"} or not self._occupied_without_worker(device):
                 continue
             self._external_busy_until[device] = time.monotonic() + _TAKEOVER_COOLDOWN_S
             row = dataclasses.replace(
@@ -763,6 +800,18 @@ class StandaloneLeaseBackend:
             releases.append(row)
         return releases
 
+    def _occupied_without_worker(self, device: str) -> bool:
+        index, idle, baseline = self._probe(device)
+        if index < 0 or idle:
+            return False
+        if baseline is None:
+            # An injected probe may report only index and known idle/busy state.
+            return True
+        utilization, pids = baseline.get("utilization"), baseline.get("compute_pids")
+        return (type(utilization) is int and utilization > 0) or (
+            isinstance(pids, list) and any(type(pid) is int and pid > 0 for pid in pids)
+        )
+
     @staticmethod
     def _retained_bookings(
         policy: BookingPolicy,
@@ -772,7 +821,10 @@ class StandaloneLeaseBackend:
         clean: set[str],
     ) -> set[str]:
         active = any(row.attempt_id is not None and row.gpu_uuid not in clean for row in existing)
-        keep = [row for row in existing if row.gpu_uuid in devices and row.state != "draining"]
+        keep = [
+            row for row in existing
+            if row.gpu_uuid in devices and (row.state != "draining" or row.reason == "External takeover")
+        ]
         keep.sort(key=lambda row: (row.gpu_uuid in clean, row.gpu_uuid not in demanded))
         keep_devices = {row.gpu_uuid for row in keep[: policy.limit]}
         if not demanded and not active and policy.idle_retention == "release":
@@ -816,6 +868,7 @@ class StandaloneLeaseBackend:
                 )
             elif row.owner is not None and (
                 policy.idle_retention == "release" or row.owner["mib"] != policy.idle_vram_mib
+                or row.owner.get("mode", "vram") != policy.idle_signal_mode
             ):
                 self.bookings.save(
                     dataclasses.replace(
@@ -838,7 +891,7 @@ class StandaloneLeaseBackend:
         capacity = policy.limit - len(existing)
         now = time.monotonic()
         self._external_busy_until = {uuid: until for uuid, until in self._external_busy_until.items() if until > now}
-        if policy.idle_retention != "keep":
+        if policy.idle_retention == "release" and not demand:
             self._replacement_slots = 0
         else:
             self._replacement_slots = min(self._replacement_slots, max(0, capacity))

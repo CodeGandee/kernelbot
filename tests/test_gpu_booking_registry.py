@@ -6,6 +6,7 @@ from dataclasses import replace
 from threading import Barrier
 
 import pytest
+
 from libkernelbot.gpu_bookings import BookingRegistry, PolicyConflict
 
 GPU, GPU2, GPU3 = [f"GPU-{n:08d}-0000-0000-0000-{n:012d}" for n in range(3)]
@@ -139,3 +140,21 @@ def test_snapshot_withholds_unpublished_ownership_after_interrupted_recheck(regi
     assert registry.snapshot() is None
     registry.publish(chosen)
     assert registry.snapshot()["bookings"] == [{"gpu_uuid": GPU2, "state": "recovering"}]
+
+
+def test_drained_release_makes_slot_available_without_applying_new_policy(registry):
+    first = registry.stage(policy(limit=1))["desired_revision"]
+    booking = registry.reserve(GPU, registry.desired())
+    registry.publish(registry.desired())
+    next_revision = registry.stage(policy(expected=first, limit=1, idle_vram_mib=128))["desired_revision"]
+    next_policy = registry.desired()
+
+    draining = replace(booking, state="draining")
+    registry.save(draining)
+    registry.release_drained([draining])
+    assert registry.get(GPU) is None
+    assert registry.describe_policy()["applied_revision"] == first
+    assert registry.snapshot() is None
+    assert registry.reserve(GPU2, next_policy) is not None
+    registry.publish(next_policy)
+    assert registry.describe_policy()["applied_revision"] == next_revision

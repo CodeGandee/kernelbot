@@ -323,12 +323,7 @@ class BookingRegistry:
     def publish(self, policy: BookingPolicy, releases: Sequence[Booking] = ()) -> None:
         """Publish a recheck and its verified releases in one transaction."""
         with self._db(write=True) as db:
-            for booking in releases:
-                db.execute(
-                    "DELETE FROM bookings WHERE gpu_uuid=? AND generation=? "
-                    "AND owner IS NULL AND attempt_id IS NULL AND state='draining'",
-                    (booking.gpu_uuid, booking.generation),
-                )
+            self._delete_drained(db, releases)
             db.execute("DELETE FROM published_bookings")
             db.execute("INSERT INTO published_bookings SELECT gpu_uuid, state FROM bookings")
             db.execute(
@@ -336,6 +331,19 @@ class BookingRegistry:
                 "WHERE id=1",
                 (policy.revision, time.time(), self.boot_id),
             )
+
+    def release_drained(self, releases: Sequence[Booking]) -> None:
+        """Free verified slots under the physical locks before booking replacements."""
+        with self._db(write=True) as db:
+            self._delete_drained(db, releases)
+
+    @staticmethod
+    def _delete_drained(db: sqlite3.Connection, releases: Sequence[Booking]) -> None:
+        db.executemany(
+            "DELETE FROM bookings WHERE gpu_uuid=? AND generation=? "
+            "AND owner IS NULL AND attempt_id IS NULL AND state='draining'",
+            [(booking.gpu_uuid, booking.generation) for booking in releases],
+        )
 
     def snapshot(self) -> dict[str, Any] | None:
         """Read the current public snapshot without changing local ownership."""
@@ -348,7 +356,9 @@ class BookingRegistry:
             # process. An older view must not report that UUID as available.
             if db.execute(
                 "SELECT 1 FROM bookings b LEFT JOIN published_bookings p USING(gpu_uuid) "
-                "WHERE p.gpu_uuid IS NULL OR p.state != b.state LIMIT 1"
+                "WHERE p.gpu_uuid IS NULL OR p.state != b.state "
+                "UNION ALL SELECT 1 FROM published_bookings p LEFT JOIN bookings b USING(gpu_uuid) "
+                "WHERE b.gpu_uuid IS NULL LIMIT 1"
             ).fetchone():
                 return None
             return {

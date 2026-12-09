@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
 from libkernelbot.consts import SubmissionMode, register_gpu
 from libkernelbot.gpu_executor import CleanupUncertain, DeviceContention, GpuExecutor
 from libkernelbot.gpu_lease_backend import StandaloneLeaseBackend
@@ -573,3 +574,58 @@ def test_booked_takeover_keeps_vacated_slot_until_an_alternate_is_idle(booking_e
     assert owners == {}
     foreign.remove(GPU2)
     assert booking_states(executor.recheck_bookings([])) == {GPU2: "booked"}
+
+
+@pytest.mark.parametrize("retention", ["keep", "release"])
+def test_booked_takeover_replaces_reservation_without_worker(booking_executor, retention):
+    make, owners, foreign, _ = booking_executor
+    executor = make()
+    stage_booking_policy(executor, limit=1, idle_retention=retention)
+    assert booking_states(executor.recheck_bookings([[GPU, GPU2]])) == {GPU: "booked"}
+    if retention == "keep":
+        request = request_for("one")
+        assert rpc(executor, "claim", request=request)["state"] == "running"
+        assert terminal(executor, "job")["state"] == "completed"
+    assert not owners
+    assert executor.bookings.get(GPU).owner is None
+    foreign.add(GPU)
+    demand = [[GPU, GPU2]] if retention == "release" else []
+    assert booking_states(executor.recheck_bookings(demand)) == {GPU2: "booked"}
+    assert foreign == {GPU}
+
+
+def test_takeover_does_not_publish_policy_when_maintenance_fails(booking_executor, monkeypatch):
+    make, owners, foreign, _ = booking_executor
+    executor = make()
+    old_revision = stage_booking_policy(executor, limit=1)["desired_revision"]
+    executor.recheck_bookings([[GPU]])
+    new_revision = stage_booking_policy(executor, limit=1, idle_vram_mib=128)["desired_revision"]
+    foreign.add(GPU)
+
+    def fail(*args):
+        raise OSError("Maintenance unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(executor.lease_backend, "_maintain_bookings", fail)
+        with pytest.raises(OSError, match="Maintenance unavailable"):
+            executor.recheck_bookings([])
+    assert executor.booking_policy()["applied_revision"] == old_revision
+    assert booking_states(executor.recheck_bookings([])) == {GPU2: "booked"}
+    assert executor.booking_policy()["applied_revision"] == new_revision
+    assert owners[GPU2]["mib"] == 128
+
+
+def test_mode_switch_reconciles_worker_after_busy_lock_clears(booking_executor):
+    make, owners, _, _ = booking_executor
+    executor = make()
+    stage_booking_policy(executor, limit=1)
+    executor.recheck_bookings([[GPU]])
+    old_pid = owners[GPU]["pid"]
+    stage_booking_policy(executor, limit=1, idle_signal_mode="vram_and_sm_pulse")
+    with executor.lease_backend._device_lock(GPU) as lock:
+        assert lock is not None
+        assert booking_states(executor.recheck_bookings([])) == {GPU: "recovering"}
+        assert owners[GPU]["pid"] == old_pid
+    assert booking_states(executor.recheck_bookings([])) == {GPU: "booked"}
+    assert owners[GPU]["mode"] == "vram_and_sm_pulse"
+    assert owners[GPU]["pid"] != old_pid
