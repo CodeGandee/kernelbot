@@ -46,6 +46,7 @@ class Dispatch:
     attempt_id: str
     action: str
     request: dict
+    attempt_metadata: dict | None = None
 
 
 class DurableGpuScheduler:
@@ -226,7 +227,8 @@ class DurableGpuScheduler:
             # Least recently served case, then agent, then FIFO among its waiting submissions.
             cur.execute(
                 """
-                SELECT j.*,a.host,a.acquired_at FROM leaderboard.gpu_job j
+                SELECT j.*,a.host,a.acquired_at,a.receipt AS attempt_receipt
+                FROM leaderboard.gpu_job j
                 LEFT JOIN leaderboard.gpu_attempt a ON a.id=j.attempt_id
                 WHERE scope=%s AND next_poll <= clock_timestamp()
                 ORDER BY (j.state <> 'waiting_for_gpu') DESC,
@@ -249,6 +251,8 @@ class DurableGpuScheduler:
             hosts = request["hosts"]
             host = row["host"]
             attempt = row["attempt_id"]
+            raw_meta = row.get("attempt_receipt")
+            attempt_metadata = raw_meta if isinstance(raw_meta, dict) else None
             if row["state"] == "waiting_for_gpu":
                 if row["cancel_requested"] or row["queue_deadline"].timestamp() <= time.time():
                     state = "cancelled" if row["cancel_requested"] else "queue_expired"
@@ -257,6 +261,7 @@ class DurableGpuScheduler:
                     return None
                 attempt = str(uuid.uuid4())
                 host = hosts[row["host_offset"] % len(hosts)]
+                attempt_metadata = None
                 cur.execute(
                     """INSERT INTO leaderboard.gpu_attempt(id,submission_id,host,state)
                     VALUES (%s,%s,%s,'claiming')""",
@@ -270,9 +275,14 @@ class DurableGpuScheduler:
                 self._publish_state(db, sub_id, "claiming")
                 action = "claim"
             else:
+                timeout_grace = (
+                    30.0 if request.get("execution_backend") == "evaluator-http" else 0.0
+                )
                 over_time = row["acquired_at"] is not None and (
                     time.time()
-                    > row["acquired_at"].timestamp() + request["execution_timeout_seconds"]
+                    > row["acquired_at"].timestamp()
+                    + request["execution_timeout_seconds"]
+                    + timeout_grace
                 )
                 action = "cancel" if row["cancel_requested"] or over_time else "status"
             # A second coordinator may reconcile this ID after a crash or lost reply.
@@ -283,7 +293,7 @@ class DurableGpuScheduler:
                 (sub_id,),
             )
             db.connection.commit()
-            return Dispatch(sub_id, host, str(attempt), action, request)
+            return Dispatch(sub_id, host, str(attempt), action, request, attempt_metadata)
 
     def _finish_runs(self, db, row: dict, reply: dict) -> tuple[str, str | None]:
         from libkernelbot.background_submission_manager import _ranked_completion_status
@@ -338,6 +348,59 @@ class DurableGpuScheduler:
                     )
         return status, error
 
+    @staticmethod
+    def _retry_exhausted(cur: Any, sub_id: int, row: dict, state: str) -> bool:
+        max_retries = row["request"].get("max_retryable_attempts")
+        if state != "contended" or type(max_retries) is not int or max_retries < 0:
+            return False
+        cur.execute(
+            """SELECT count(*) AS cnt FROM leaderboard.gpu_attempt
+               WHERE submission_id=%s AND state='contended'""",
+            (sub_id,),
+        )
+        return cur.fetchone()["cnt"] > max_retries
+
+    def _record_terminal(
+        self, db: Any, cur: Any, sub_id: int, row: dict, state: str, reply: dict
+    ) -> None:
+        if state == "cancelled" or (
+            row["cancel_requested"]
+            and reply.get("host_receipt", {}).get("verdict")
+            not in {"success", "failure", "time_limit_exceeded"}
+        ):
+            final = "cancelled" if row["cancel_requested"] else "timed_out"
+            self._publish_state(db, sub_id, final, terminal=True)
+        elif state in ("busy", "absent", "contended"):
+            if self._retry_exhausted(cur, sub_id, row, state):
+                self._publish_state(
+                    db,
+                    sub_id,
+                    "failed",
+                    terminal=True,
+                    error=reply.get("error") or "Maximum retryable attempts exceeded",
+                )
+            else:
+                cur.execute(
+                    """UPDATE leaderboard.gpu_job SET attempt_id=NULL,
+                               wait_since=COALESCE(wait_since,clock_timestamp())
+                               WHERE submission_id=%s""",
+                    (sub_id,),
+                )
+                self._publish_state(db, sub_id, "waiting_for_gpu")
+        elif state == "completed":
+            final, error = self._finish_runs(db, row, reply)
+            self._publish_state(db, sub_id, final, terminal=True, error=error)
+        elif state in ("failed", "timed_out"):
+            self._publish_state(
+                db,
+                sub_id,
+                state,
+                terminal=True,
+                error=reply.get("error") or "Executor failed to complete the benchmark",
+            )
+        else:
+            raise ValueError(f"Unknown executor state {state!r}")
+
     def _record(self, work: Dispatch, reply: dict) -> None:
         with self.db as db, db.connection.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
@@ -376,11 +439,17 @@ class DurableGpuScheduler:
                 for k in ("requested_mhz", "observed_mhz", "active_samples", "compliant")
                 if k in evidence
             }
+            in_flight_meta = {
+                k: reply[k]
+                for k in ("evaluator_job_id", "job_id")
+                if reply.get(k) is not None
+            }
             cur.execute(
                 """UPDATE leaderboard.gpu_attempt SET state=%s,
                 acquired_at=COALESCE(acquired_at,to_timestamp(%s)),
                 gpu_uuid=COALESCE(gpu_uuid,%s),gpu_index=COALESCE(gpu_index,%s),
-                clock_evidence=COALESCE(%s,clock_evidence)
+                clock_evidence=COALESCE(%s,clock_evidence),
+                receipt=COALESCE(%s,receipt)
                 WHERE id=%s""",
                 (
                     state,
@@ -388,6 +457,7 @@ class DurableGpuScheduler:
                     reply.get("gpu_uuid"),
                     reply.get("gpu_index"),
                     Json(evidence) if evidence else None,
+                    Json(in_flight_meta) if in_flight_meta else None,
                     work.attempt_id,
                 ),
             )
@@ -406,34 +476,7 @@ class DurableGpuScheduler:
                        WHERE submission_id=%s""",
                     (gpu_seconds, sub_id),
                 )
-                if state == "cancelled" or (
-                    row["cancel_requested"]
-                    and reply.get("host_receipt", {}).get("verdict")
-                    not in {"success", "failure", "time_limit_exceeded"}
-                ):
-                    final = "cancelled" if row["cancel_requested"] else "timed_out"
-                    self._publish_state(db, sub_id, final, terminal=True)
-                elif state in ("busy", "absent", "contended"):
-                    cur.execute(
-                        """UPDATE leaderboard.gpu_job SET attempt_id=NULL,
-                                   wait_since=COALESCE(wait_since,clock_timestamp())
-                                   WHERE submission_id=%s""",
-                        (sub_id,),
-                    )
-                    self._publish_state(db, sub_id, "waiting_for_gpu")
-                elif state == "completed":
-                    final, error = self._finish_runs(db, row, reply)
-                    self._publish_state(db, sub_id, final, terminal=True, error=error)
-                elif state in ("failed", "timed_out"):
-                    self._publish_state(
-                        db,
-                        sub_id,
-                        state,
-                        terminal=True,
-                        error="Executor failed to complete the benchmark",
-                    )
-                else:
-                    raise ValueError(f"Unknown executor state {state!r}")
+                self._record_terminal(db, cur, sub_id, row, state, reply)
             cur.execute(
                 """UPDATE leaderboard.gpu_job SET next_poll=clock_timestamp()+%s*interval '1 second'
                          WHERE submission_id=%s AND next_poll IS NOT NULL""",
@@ -446,9 +489,21 @@ class DurableGpuScheduler:
             if work.action == "claim":
                 reply = await self.launcher.claim(work.host, work.attempt_id, work.request)
             elif work.action == "cancel":
-                reply = await self.launcher.cancel(work.host, work.attempt_id)
+                cancel_attempt = getattr(self.launcher, "cancel_attempt", None)
+                if callable(cancel_attempt):
+                    reply = await cancel_attempt(
+                        work.host, work.attempt_id, work.request, work.attempt_metadata
+                    )
+                else:
+                    reply = await self.launcher.cancel(work.host, work.attempt_id)
             else:
-                reply = await self.launcher.status(work.host, work.attempt_id)
+                status_attempt = getattr(self.launcher, "status_attempt", None)
+                if callable(status_attempt):
+                    reply = await status_attempt(
+                        work.host, work.attempt_id, work.request, work.attempt_metadata
+                    )
+                else:
+                    reply = await self.launcher.status(work.host, work.attempt_id)
         except Exception:
             logger.warning("Lost executor reply for attempt %s", work.attempt_id, exc_info=True)
             reply = {"state": "reconciling"}

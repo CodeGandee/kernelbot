@@ -629,3 +629,41 @@ def test_mode_switch_reconciles_worker_after_busy_lock_clears(booking_executor):
     assert booking_states(executor.recheck_bookings([])) == {GPU: "booked"}
     assert owners[GPU]["mode"] == "vram_and_sm_pulse"
     assert owners[GPU]["pid"] != old_pid
+
+    # Switching back to vram on a clean idle GPU also recycles the active worker immediately.
+    pulse_pid = owners[GPU]["pid"]
+    stage_booking_policy(executor, limit=1, idle_signal_mode="vram")
+    assert booking_states(executor.recheck_bookings([])) == {GPU: "booked"}
+    assert owners[GPU]["mode"] == "vram"
+    assert owners[GPU]["pid"] != pulse_pid
+
+
+def test_booked_takeover_replaces_recovering_reservation_without_worker(booking_executor):
+    make, owners, foreign, _ = booking_executor
+    executor = make()
+    stage_booking_policy(executor, limit=1, idle_retention="keep")
+    assert booking_states(executor.recheck_bookings([[GPU, GPU2]])) == {GPU: "booked"}
+
+    # Simulate _prepare_booked_gpu stopping the worker (state="recovering", owner=None)
+    # and a foreign compute process taking the GPU before the evaluation claims it.
+    booking = executor.bookings.get(GPU)
+    assert booking is not None
+    assert executor.lease_backend._clear_idle_vram(booking, publish=True) is not None
+    cleared = executor.bookings.get(GPU)
+    assert cleared is not None and cleared.owner is None
+    executor.bookings.save(
+        type(cleared)(
+            cleared.gpu_uuid,
+            cleared.generation,
+            cleared.boot_id,
+            "recovering",
+            None,
+            None,
+            "Preparing evaluation",
+        ),
+        publish=True,
+    )
+    foreign.add(GPU)
+    assert booking_states(executor.recheck_bookings([])) == {GPU2: "booked"}
+    assert foreign == {GPU}
+    assert set(owners) == {GPU2}

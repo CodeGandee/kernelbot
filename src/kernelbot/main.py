@@ -23,6 +23,11 @@ from libkernelbot import consts
 from libkernelbot.application_validation import ApplicationValidationService
 from libkernelbot.backend import KernelBackend
 from libkernelbot.background_submission_manager import BackgroundSubmissionManager
+from libkernelbot.evaluator_http import (
+    EXECUTION_BACKEND_EVALUATOR_HTTP,
+    evaluator_http_config_from_env,
+    register_evaluator_http_runner,
+)
 from libkernelbot.launchers import GitHubLauncher, ModalLauncher
 from libkernelbot.launchers.shared_gpu import register_shared_gpu_launcher
 from libkernelbot.utils import setup_logging
@@ -33,6 +38,14 @@ logger = setup_logging(__name__)
 def create_backend(debug_mode: bool = False) -> KernelBackend:
     """Create and configure a KernelBackend with launchers."""
     backend = KernelBackend(env=env, debug_mode=debug_mode)
+    execution_backend = os.getenv("KERNELBOT_EXECUTION_BACKEND")
+    if execution_backend == EXECUTION_BACKEND_EVALUATOR_HTTP:
+        register_evaluator_http_runner(
+            backend,
+            evaluator_http_config_from_env(),
+            verify_startup=True,
+        )
+        return backend
     factory = os.getenv("KERNELBOT_SHARED_GPU_FACTORY")
     if factory:
         register_shared_gpu_launcher(backend, factory)

@@ -46,13 +46,18 @@ env.APPLICATION_VALIDATION_ENABLED = os.getenv(
     "APPLICATION_VALIDATION_ENABLED",
     "true",
 ).lower() in {"1", "true", "yes"}
+env.EXECUTION_BACKEND = os.getenv("KERNELBOT_EXECUTION_BACKEND")
+env.EVALUATOR_SOCKET = os.getenv("EVALUATOR_SOCKET")
 
 
 def init_environment(skip_discord: bool = False):
     """Validate required environment variables."""
-    required_env_vars = (
-        [] if os.getenv("KERNELBOT_SHARED_GPU_FACTORY") else ["GITHUB_TOKEN", "GITHUB_REPO"]
+    uses_custom_backend = bool(os.getenv("KERNELBOT_SHARED_GPU_FACTORY")) or (
+        os.getenv("KERNELBOT_EXECUTION_BACKEND") == "evaluator-http"
     )
+    required_env_vars = [] if uses_custom_backend else ["GITHUB_TOKEN", "GITHUB_REPO"]
+    if os.getenv("KERNELBOT_EXECUTION_BACKEND") == "evaluator-http":
+        required_env_vars.append("EVALUATOR_SOCKET")
     if not skip_discord:
         required_env_vars.append("DISCORD_TOKEN")
     for var in required_env_vars:

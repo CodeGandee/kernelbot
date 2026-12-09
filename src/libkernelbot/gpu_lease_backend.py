@@ -917,7 +917,11 @@ class StandaloneLeaseBackend:
                     owner,
                 ):
                     continue
-            elif booking.state not in {"booked", "evaluating"} or not self._occupied_without_worker(
+            elif booking.state not in {
+                "booked",
+                "evaluating",
+                "recovering",
+            } or not self._occupied_without_worker(
                 device
             ):
                 continue
