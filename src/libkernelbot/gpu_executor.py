@@ -7,14 +7,12 @@ import dataclasses
 import datetime as dt
 import fcntl
 import functools
-import hashlib
 import importlib
 import json
 import math
 import os
 import re
 import signal
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -24,14 +22,24 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-from libkernelbot import gpu_idle_vram
-from libkernelbot.gpu_bookings import Booking, BookingPolicy, BookingRegistry, PolicyConflict
+from libkernelbot.gpu_bookings import BookingRegistry
+from libkernelbot.gpu_lease_backend import (
+    DeviceSelection,
+    GpuProbe,
+    HostGpuInventory,
+    HostGpuLease,
+    StandaloneGpuLease,
+    StandaloneLeaseBackend,
+    StandaloneMode,
+)
+from libkernelbot.gpu_lease_backend import (
+    gpu_probe as _gpu_probe,
+)
 from libkernelbot.run_eval import FullResult
 from libkernelbot.watchdog import boot_time_ns, process_start_ticks
 from libkernelbot.watchdog import request as watchdog_request
 
 Json = dict[str, Any]
-GpuProbe = Callable[[str], tuple[int, bool] | tuple[int, bool, Json]]
 EvaluatePass = Callable[[Json, Json], FullResult]
 _GPU_UUID = re.compile(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _ATTEMPT = re.compile(r"[A-Za-z0-9_-]{1,128}")
@@ -43,33 +51,6 @@ class DeviceContention(RuntimeError):
 
 class CleanupUncertain(DeviceContention):
     """The evaluation stopped but the device needs operator attention before reuse."""
-
-
-def _gpu_probe(device: str) -> tuple[int, bool, Json]:
-    """Read host index and instantaneous eligibility directly from the local driver."""
-    command = ["nvidia-smi", "--id", device, "--format=csv,noheader,nounits"]
-    row = (
-        subprocess.check_output(
-            [*command, "--query-gpu=index,uuid,utilization.gpu,memory.used"],
-            text=True,
-            timeout=5,
-        )
-        .strip()
-        .split(",")
-    )
-    index, uuid, usage, memory = [field.strip() for field in row]
-    if uuid != device or not usage.isdecimal() or not memory.isdecimal():
-        raise ValueError("GPU telemetry does not identify a measurable physical device")
-    pids = subprocess.check_output(
-        [*command, "--query-compute-apps=pid"],
-        text=True,
-        timeout=5,
-    ).strip()
-    compute_pids = (
-        [] if pids in {"", "No running processes found"} else list(map(int, pids.splitlines()))
-    )
-    baseline = {"utilization": int(usage), "used_mib": int(memory), "compute_pids": compute_pids}
-    return int(index), not compute_pids and int(usage) == 0 and int(memory) <= 4, baseline
 
 
 def _json_default(value: object) -> object:
@@ -141,36 +122,6 @@ def _source_revision() -> str | None:
         return None
 
 
-@dataclasses.dataclass(frozen=True)
-class _Lease:
-    device: str
-    index: int
-    acquired_at: float
-    boot_ns: int
-    idle_baseline: Json | None
-    marker: Path
-    descriptor: int
-
-
-def _allocate_for_demand(
-    demand: list[list[str]], devices: list[str], existing: list[Booking],
-    reserve: Callable[[str], bool],
-) -> None:
-    used: set[str] = set()
-    reusable = {
-        booking.gpu_uuid for booking in existing
-        if booking.state == "booked" and booking.attempt_id is None
-    }
-    occupied = {booking.gpu_uuid for booking in existing} - reusable
-    choices = ([device for device in devices if device in job and device not in occupied]
-               for job in demand)
-    for job in sorted(choices, key=len):
-        for device in sorted(job, key=lambda uuid: uuid not in reusable):
-            if device not in used and (device in reusable or reserve(device)):
-                used.add(device)
-                break
-
-
 class GpuExecutor:
     """Claim only qualified local GPUs and persist idempotent host responses.
 
@@ -189,6 +140,8 @@ class GpuExecutor:
         Host-private endpoint for independently enforced ranked attempts.
     booking_enabled
         Enable the authoritative GPU booking policy in this lock namespace.
+    standalone_mode
+        Select opportunistic discovery, static pinning, or local bookings.
     """
 
     def __init__(
@@ -196,283 +149,49 @@ class GpuExecutor:
         host: str,
         state_dir: Path,
         lock_dir: Path,
-        devices: list[str],
+        devices: DeviceSelection,
         evaluate_pass: EvaluatePass,
         *,
         probe: GpuProbe = _gpu_probe,
         watchdog_socket: str | Path | None = None,
         booking_enabled: bool = False,
+        standalone_mode: StandaloneMode | None = None,
     ) -> None:
-        if not host or any(not _GPU_UUID.fullmatch(uuid) for uuid in devices):
+        if not host or (devices != "auto" and any(not _GPU_UUID.fullmatch(uuid) for uuid in devices)):
             raise ValueError("Configured host and physical GPU UUIDs are required")
         self.host = host
         self.state_dir = Path(state_dir).resolve()
         self.lock_dir = Path(lock_dir).resolve()
-        self.devices = list(dict.fromkeys(devices))
+        self.devices: DeviceSelection = "auto" if devices == "auto" else list(dict.fromkeys(devices))
         self.plugin = _plugin(evaluate_pass)
-        self.probe = probe
         self.watchdog_socket = Path(watchdog_socket) if watchdog_socket else None
         self.revision = _source_revision()
         self.state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-        self.lock_dir.mkdir(parents=True, mode=0o755 if booking_enabled else 0o777, exist_ok=True)
-        self.booking_enabled = booking_enabled
-        self.bookings = BookingRegistry(self.lock_dir, self.devices) if booking_enabled else None
+        self.lease_backend = StandaloneLeaseBackend(
+            self.state_dir, self.lock_dir, self.devices, probe,
+            booking_enabled=booking_enabled, mode=standalone_mode,
+        )
+
+    @property
+    def bookings(self) -> BookingRegistry | None:
+        """Return the local booking registry when standalone bookings are enabled."""
+        return self.lease_backend.bookings
+
+    def inventory(self) -> list[HostGpuInventory]:
+        """Return host GPU observations from the local lease backend."""
+        return self.lease_backend.inventory()
 
     def booking_policy(self, payload: Json | None = None) -> Json:
         """Read or conditionally stage the local executor's booking policy."""
-        if self.bookings is None:
-            return {"error": "unavailable", "detail": "GPU bookings are disabled"}
-        try:
-            if payload is None:
-                return self.bookings.describe_policy()
-            return self.bookings.stage(payload)
-        except PolicyConflict as exc:
-            return {"error": "conflict", "detail": str(exc)}
-        except ValueError as exc:
-            return {"error": "invalid_policy", "detail": str(exc)}
-        except (OSError, sqlite3.Error):
-            return {"error": "unavailable", "detail": "GPU booking authority is unavailable"}
+        return self.lease_backend.booking_policy(payload)
 
     def gpu_bookings(self) -> Json | None:
         """Return an applied local booking snapshot, if the authority is available."""
-        try:
-            return self.bookings.snapshot() if self.bookings else None
-        except (OSError, sqlite3.Error, ValueError):
-            return None
-
-    def _device_path(self, device: str, suffix: str) -> Path:
-        return self.lock_dir / f"{hashlib.sha256(device.encode()).hexdigest()}.{suffix}"
-
-    @contextlib.contextmanager
-    def _device_lock(self, device: str) -> Iterator[int | None]:
-        descriptor = os.open(
-            self._device_path(device, "lock"),
-            os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW,
-            0o666,
-        )
-        with os.fdopen(descriptor, "rb"):
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                yield None
-            else:
-                yield descriptor
-
-    def _held(self, device: str) -> bool:
-        return any(
-            os.path.lexists(self._device_path(device, suffix))
-            for suffix in ("scheduler-owner", "watchdog-maintenance", "watchdog-scope")
-        )
-
-    def _probe(self, device: str) -> tuple[int, bool, Json | None]:
-        try:
-            index, idle, *baseline = self.probe(device)
-        except (ValueError, OSError, subprocess.SubprocessError):
-            return -1, False, None
-        return index, idle, baseline[0] if baseline else None
-
-    def _probe_for_attempt(
-        self, device: str, booking: Booking | None, queue_deadline: float,
-    ) -> tuple[int, bool, Json | None]:
-        if booking is None or booking.state != "recovering":
-            return self._probe(device)
-        # Driver-wide VRAM accounting can lag after the CUDA process disappears.
-        until = min(queue_deadline, time.time() + 1.0)
-        while True:
-            index, idle, baseline = self._probe(device)
-            remaining = until - time.time()
-            if (
-                idle or not baseline or remaining <= 0
-                or baseline.get("compute_pids") != [] or baseline.get("utilization") != 0
-            ):
-                return index, idle, baseline
-            time.sleep(min(0.05, remaining))
-
-    def _attempt_cleared(self, booking: Booking) -> bool:
-        # The supervisor publishes verified cleanup before unlinking its marker
-        # and releasing the inherited flock. A crash before launch leaves no input.
-        if self._held(booking.gpu_uuid):
-            return False
-        if booking.attempt_id is None:
-            return True
-        root = self.state_dir / booking.attempt_id
-        status = root / "status.json"
-        try:
-            row = json.loads(status.read_text())
-        except FileNotFoundError:
-            return not (root / "input.json").exists()
-        except (OSError, ValueError):
-            return False
-        if row.get("state") == "absent":
-            return not (root / "input.json").exists()
-        return (
-            row.get("state") in {"completed", "failed", "timed_out", "cancelled", "contended"}
-            and not row.get("cleanup_uncertain")
-        )
-
-    def _clear_idle_vram(self, booking: Booking, *, publish: bool = False) -> Booking | None:
-        assert self.bookings is not None
-        if booking.owner is None:
-            return booking
-        if not gpu_idle_vram.stop(booking.gpu_uuid, booking.owner):
-            self.bookings.save(dataclasses.replace(
-                booking, state="draining" if booking.state == "draining" else "recovering",
-                reason="Idle CUDA process or allocation exit is unresolved",
-            ), publish=publish)
-            return None
-        booking = dataclasses.replace(booking, owner=None)
-        self.bookings.save(booking, publish=publish)
-        return booking
-
-    def _reconcile_idle(self, booking: Booking, policy: BookingPolicy) -> None:
-        assert self.bookings is not None
-        if booking.owner is not None and policy.idle_retention == "keep":
-            if (
-                booking.owner["mib"] == policy.idle_vram_mib
-                and gpu_idle_vram.inspect(booking.gpu_uuid, booking.owner) == "ready"
-            ):
-                self.bookings.save(dataclasses.replace(booking, state="booked", reason=None))
-                return
-        booking = self._clear_idle_vram(booking)
-        if booking is None:
-            return
-        if policy.idle_retention == "release":
-            self.bookings.save(dataclasses.replace(booking, state="booked", reason=None))
-            return
-        booking = dataclasses.replace(booking, state="recovering", reason="Waiting for idle GPU")
-        self.bookings.save(booking)
-        if not self._probe(booking.gpu_uuid)[1]:
-            return
-
-        def record_owner(owner: gpu_idle_vram.IdleVramOwner) -> None:
-            self.bookings.save(dataclasses.replace(booking, owner=owner))
-
-        try:
-            owner = gpu_idle_vram.start(booking.gpu_uuid, policy.idle_vram_mib, record_owner)
-        except gpu_idle_vram.IdleVramError:
-            current = self.bookings.get(booking.gpu_uuid)
-            assert current is not None
-            self.bookings.save(dataclasses.replace(current, reason="Idle VRAM allocation failed"))
-        else:
-            ready = dataclasses.replace(booking, state="booked", owner=owner, reason=None)
-            self.bookings.save(ready)
+        return self.lease_backend.gpu_bookings()
 
     def recheck_bookings(self, demand: list[list[str]]) -> Json | None:
-        """Apply one policy revision against eligible queued demand and local ownership."""
-        if self.bookings is None:
-            return None
-        if not isinstance(demand, list) or any(
-            not isinstance(job, list) or not all(isinstance(device, str) for device in job)
-            for job in demand
-        ):
-            raise ValueError("GPU booking demand must contain lists of eligible UUIDs")
-        with self.bookings.gate(exclusive=True) as entered, contextlib.ExitStack() as locks:
-            if not entered:
-                return self.gpu_bookings()
-            policy = self.bookings.desired()
-            if policy is None:
-                return None
-            self._recheck(policy, demand, locks)
-        return self.gpu_bookings()
-
-    def _recheck(
-        self, policy: BookingPolicy, demand: list[list[str]], locks: contextlib.ExitStack,
-    ) -> None:
-        assert self.bookings is not None
-        existing = self.bookings.list_bookings()
-        devices = [device for device in policy.eligible_gpu_uuids if device in self.devices]
-        demanded = {device for candidates in demand for device in candidates if device in devices}
-        locked = {
-            row.gpu_uuid for row in existing
-            if locks.enter_context(self._device_lock(row.gpu_uuid)) is not None
-        }
-        clean = {
-            row.gpu_uuid for row in existing
-            if row.gpu_uuid in locked and self._attempt_cleared(row)
-        }
-        keep = self._retained_bookings(policy, existing, devices, demanded, clean)
-        releases = self._maintain_bookings(policy, existing, locked, clean, keep)
-        self._book_waiting_devices(policy, demand, devices)
-        self.bookings.publish(policy, releases)
-
-    @staticmethod
-    def _retained_bookings(
-        policy: BookingPolicy, existing: list[Booking], devices: list[str],
-        demanded: set[str], clean: set[str],
-    ) -> set[str]:
-        active = any(row.attempt_id is not None and row.gpu_uuid not in clean for row in existing)
-        keep = [
-            row for row in existing if row.gpu_uuid in devices and row.state != "draining"
-        ]
-        keep.sort(key=lambda row: (row.gpu_uuid in clean, row.gpu_uuid not in demanded))
-        keep_devices = {row.gpu_uuid for row in keep[:policy.limit]}
-        if not demanded and not active and policy.idle_retention == "release":
-            keep_devices.clear()
-        if demanded and len(existing) >= policy.limit and demanded - keep_devices:
-            # An idle booking that cannot serve queued work can give its slot
-            # to another eligible device on the next poll.
-            keep_devices.difference_update(clean - demanded)
-        return keep_devices
-
-    def _maintain_bookings(
-        self, policy: BookingPolicy, existing: list[Booking], locked: set[str],
-        clean: set[str], keep_devices: set[str],
-    ) -> list[Booking]:
-        assert self.bookings is not None
-        releases = []
-        for row in existing:
-            device = row.gpu_uuid
-            if device not in keep_devices:
-                row = dataclasses.replace(row, state="draining")
-                self.bookings.save(row)
-                if device in clean:
-                    row = self._clear_idle_vram(dataclasses.replace(row, attempt_id=None))
-                    if row is not None:
-                        self.bookings.save(row)
-                        releases.append(row)
-            elif device in clean:
-                row = dataclasses.replace(row, attempt_id=None, boot_id=self.bookings.boot_id)
-                self._reconcile_idle(row, policy)
-            elif device in locked:
-                self.bookings.save(dataclasses.replace(
-                    row, state="recovering", reason="Evaluation cleanup is unresolved",
-                ))
-            elif row.owner is not None and (
-                policy.idle_retention == "release" or row.owner["mib"] != policy.idle_vram_mib
-            ):
-                self.bookings.save(dataclasses.replace(
-                    row, state="recovering", reason="Waiting to update idle VRAM",
-                ))
-        return releases
-
-    def _book_waiting_devices(
-        self, policy: BookingPolicy, demand: list[list[str]], devices: list[str],
-    ) -> None:
-        assert self.bookings is not None
-        existing = self.bookings.list_bookings()
-        # Keep verified removals excluded until publication under their locks.
-        capacity = policy.limit - len(existing)
-        unavailable: set[str] = set()
-
-        def reserve(device: str) -> bool:
-            nonlocal capacity
-            if capacity <= 0:
-                return False
-            if device in unavailable:
-                return False
-            with self._device_lock(device) as fd:
-                if fd is None or self._held(device) or not self._probe(device)[1]:
-                    unavailable.add(device)
-                    return False
-                assert self.bookings is not None
-                row = self.bookings.reserve(device, policy)
-                if row is not None:
-                    capacity -= 1
-                    self._reconcile_idle(row, policy)
-                return row is not None
-
-        if capacity > 0:
-            _allocate_for_demand(demand, devices, existing, reserve)
+        """Apply the next booking policy against eligible waiting work."""
+        return self.lease_backend.recheck_bookings(demand)
 
     def handle(self, payload: Json) -> Json:
         """Serve one authenticated claim, reconciliation or cancellation request."""
@@ -494,12 +213,7 @@ class GpuExecutor:
                 "kernelbot_revision": self.revision,
             }
             if op == "claim":
-                gate = (
-                    self.bookings.gate(exclusive=False) if self.bookings
-                    else contextlib.nullcontext(True)
-                )
-                with gate as entered:
-                    result = self._claim(root, identity, payload["request"]) if entered else None
+                result = self._claim(root, identity, payload["request"])
                 if result is not None:
                     return result
                 state = "busy"
@@ -527,7 +241,7 @@ class GpuExecutor:
             try:
                 fcntl.flock(supervisor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                if op == "cancel" and (not watch or cancellation.get("verdict") == "cancelled"):
+                if op == "cancel" and (not watch or (cancellation or {}).get("verdict") == "cancelled"):
                     (root / "cancel").touch(mode=0o600)
             else:
                 if watch:
@@ -546,62 +260,14 @@ class GpuExecutor:
         if not math.isfinite(queue_deadline) or not math.isfinite(budget) or budget <= 0:
             raise ValueError("Invalid shared GPU queue deadline or execution budget")
         allowed = request["devices"].get(self.host, [])
-        policy = self.bookings.applied() if self.bookings else None
-        if self.bookings and policy is None:
-            return None
-        for device in self.devices:
-            if time.time() >= queue_deadline:
+        with self.lease_backend.acquire(allowed, identity["attempt_id"], queue_deadline) as lease:
+            if lease is None:
                 return None
-            if device not in allowed:
-                continue
-            with self._device_lock(device) as descriptor:
-                if descriptor is None or self._held(device):
-                    continue
-                booking = self._prepare_booked_gpu(device, policy) if policy else None
-                if policy and booking is None:
-                    continue
-                index, idle, baseline = self._probe_for_attempt(device, booking, queue_deadline)
-                acquired = time.time()
-                acquired_boot_ns = boot_time_ns()
-                if not idle or acquired >= queue_deadline:
-                    continue
-                grant = _Lease(
-                    device, index, acquired, acquired_boot_ns, baseline,
-                    self._device_path(device, "scheduler-owner"), descriptor,
-                )
-                if self.bookings and booking:
-                    self.bookings.save(dataclasses.replace(
-                        booking, state="evaluating", attempt_id=identity["attempt_id"], reason=None,
-                    ), publish=True)
-                watchdog = self._register_watchdog(identity, request, grant, budget)
-                return self._start(root, identity, request, grant, budget, watchdog)
-        return None
-
-    def _prepare_booked_gpu(self, device: str, policy: BookingPolicy) -> Booking | None:
-        assert self.bookings is not None
-        booking = self.bookings.get(device)
-        if (
-            device not in policy.eligible_gpu_uuids or booking is None
-            or booking.state != "booked" or booking.boot_id != self.bookings.boot_id
-            or booking.attempt_id is not None
-        ):
-            return None
-        if policy.idle_retention == "keep" and (
-            booking.owner is None or gpu_idle_vram.inspect(device, booking.owner) != "ready"
-        ):
-            self.bookings.save(dataclasses.replace(
-                booking, state="recovering", reason="Idle VRAM ownership is unresolved",
-            ), publish=True)
-            return None
-        if booking.owner is not None:
-            booking = dataclasses.replace(
-                booking, state="recovering", reason="Preparing evaluation",
-            )
-            self.bookings.save(booking, publish=True)
-        return self._clear_idle_vram(booking, publish=True)
+            watchdog = self._register_watchdog(identity, request, lease, budget)
+            return self._start(root, identity, request, lease, budget, watchdog)
 
     def _register_watchdog(
-        self, identity: Json, request: Json, lease: _Lease, budget: float
+        self, identity: Json, request: Json, lease: HostGpuLease, budget: float
     ) -> Json | None:
         if self.watchdog_socket is None:
             return None
@@ -630,7 +296,7 @@ class GpuExecutor:
         root: Path,
         identity: Json,
         request: Json,
-        lease: _Lease,
+        lease: StandaloneGpuLease,
         budget: float,
         watchdog: Json | None,
     ) -> Json:
@@ -709,6 +375,7 @@ class GpuExecutor:
                 if process:
                     process.wait(timeout=3)
             except subprocess.TimeoutExpired:
+                assert process is not None
                 record["cleanup_uncertain"] = True
                 threading.Thread(target=process.wait, daemon=True).start()
             else:
@@ -880,7 +547,7 @@ def _supervise(root: Path, lease_fd: int) -> None:
         record.update(state="contended", error=str(exc))
     except DeviceContention as exc:
         record.update(state="contended", error=str(exc))
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - Record failures from evaluator plugins.
         record.update(state="failed", error=f"{type(exc).__name__}: {exc}")
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)

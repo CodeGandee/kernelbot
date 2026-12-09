@@ -1,11 +1,11 @@
 """Check durable policy and booking state without requiring CUDA devices."""
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Barrier
 
 import pytest
-
 from libkernelbot.gpu_bookings import BookingRegistry, PolicyConflict
 
 GPU, GPU2, GPU3 = [f"GPU-{n:08d}-0000-0000-0000-{n:012d}" for n in range(3)]
@@ -52,6 +52,7 @@ def test_recheck_publishes_chosen_revision_after_a_new_write(registry):
     first = registry.stage(policy())
     assert first["desired"]["idle_retention"] == "keep"
     assert first["desired"]["idle_vram_mib"] == 512
+    assert first["desired"]["idle_signal_mode"] == "vram"
     assert first["applied"] is None
     assert registry.snapshot() is None
     revision = first["desired_revision"]
@@ -90,10 +91,30 @@ def test_competing_updates_use_compare_and_swap(registry):
     assert registry.desired().revision in seen
 
 
+def test_signal_modes_are_revisioned_and_older_policy_defaults_to_vram(registry):
+    revision = registry.stage(policy())["desired_revision"]
+    with registry._db(write=True) as db:
+        row = db.execute("SELECT settings FROM policies WHERE revision=?", (revision,)).fetchone()
+        settings = json.loads(row["settings"])
+        del settings["idle_signal_mode"]
+        db.execute(
+            "UPDATE policies SET settings=? WHERE revision=?", (json.dumps(settings), revision)
+        )
+
+    first = registry.desired()
+    assert first.idle_signal_mode == "vram"
+    assert registry.stage(policy(expected=revision))["desired_revision"] == revision
+    second = registry.stage(policy(expected=revision, idle_signal_mode="vram_and_sm_pulse"))
+    reopened = BookingRegistry(registry.root.parent, registry.qualified)
+    assert reopened.desired().idle_signal_mode == "vram_and_sm_pulse"
+    assert second["desired_revision"] > revision
+
+
 @pytest.mark.parametrize("field,value", [
     ("limit", 3), ("limit", False), ("eligible_gpu_uuids", [GPU, GPU]),
     ("eligible_gpu_uuids", ["foreign"]), ("idle_retention", "other"),
     ("idle_vram_mib", 0), ("idle_vram_mib", 0.5), ("idle_vram_mib", True),
+    ("idle_signal_mode", "pulse"),
 ])
 def test_invalid_policy_leaves_store_unchanged(registry, field, value):
     with pytest.raises(ValueError):

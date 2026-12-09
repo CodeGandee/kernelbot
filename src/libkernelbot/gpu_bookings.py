@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
-    from libkernelbot.gpu_idle_vram import IdleVramOwner
+    from libkernelbot.gpu_idle_vram import IdleSignalMode, IdleVramOwner
 
 BookingState = Literal["booked", "evaluating", "recovering", "draining"]
 _MAX_BOOKINGS = 2
@@ -55,13 +55,30 @@ COMMIT;
 
 @dataclasses.dataclass(frozen=True)
 class BookingPolicy:
-    """Resolved immutable booking policy at a particular revision."""
+    """Resolved immutable booking policy at a particular revision.
+
+    Attributes
+    ----------
+    revision
+        Durable version of the policy.
+    limit
+        Maximum number of GPU bookings.
+    eligible_gpu_uuids
+        Physical GPU UUIDs allowed by this policy.
+    idle_retention
+        Whether to keep an idle reservation after work drains.
+    idle_vram_mib
+        Size of the worker's VRAM allocation in MiB.
+    idle_signal_mode
+        Whether the worker holds VRAM alone or also runs periodic SM pulses.
+    """
 
     revision: int
     limit: int
     eligible_gpu_uuids: list[str]
     idle_retention: Literal["keep", "release"]
     idle_vram_mib: int
+    idle_signal_mode: IdleSignalMode = "vram"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -194,10 +211,25 @@ class BookingRegistry:
 
     def stage(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Validate and conditionally persist a complete desired policy."""
+        expected, settings = self._policy_settings(payload)
+        with self._db(write=True) as db:
+            current = self._policy(db, "desired")
+            if expected != (current.revision if current else None):
+                raise PolicyConflict("Desired GPU booking policy revision changed")
+            if current is None or dataclasses.asdict(current) != {**settings, "revision": expected}:
+                revision = db.execute(
+                    "INSERT INTO policies(created_at, settings) VALUES (?, ?)",
+                    (time.time(), json.dumps(settings)),
+                ).lastrowid
+                db.execute("UPDATE policy_state SET desired_revision=? WHERE id=1", (revision,))
+            return self._describe_policy(db)
+
+    def _policy_settings(self, payload: dict[str, Any]) -> tuple[int | None, dict[str, Any]]:
         if not {"expected_revision", "limit", "eligible_gpu_uuids"} <= payload.keys():
             raise ValueError("expected_revision, limit, and eligible_gpu_uuids are required")
         if payload.keys() - {
-            "expected_revision", "limit", "eligible_gpu_uuids", "idle_retention", "idle_vram_mib"
+            "expected_revision", "limit", "eligible_gpu_uuids", "idle_retention", "idle_vram_mib",
+            "idle_signal_mode",
         }:
             raise ValueError("Unknown GPU booking policy fields")
         expected = payload["expected_revision"]
@@ -205,6 +237,7 @@ class BookingRegistry:
         eligible = payload["eligible_gpu_uuids"]
         retention = payload.get("idle_retention", "keep")
         mib = payload.get("idle_vram_mib", 512)
+        mode = payload.get("idle_signal_mode", "vram")
         if expected is not None and (type(expected) is not int or expected < 1):
             raise ValueError("Expected revision must be null or a positive integer")
         if type(limit) is not int or not 0 <= limit <= _MAX_BOOKINGS:
@@ -219,23 +252,15 @@ class BookingRegistry:
             raise ValueError("Idle retention must be keep or release")
         if type(mib) is not int or not 0 < mib < 2**43:
             raise ValueError("Idle VRAM must be a positive MiB amount representable in bytes")
-        settings = {
+        if mode not in ("vram", "vram_and_sm_pulse"):
+            raise ValueError("Idle signal mode must be vram or vram_and_sm_pulse")
+        return expected, {
             "limit": limit,
             "eligible_gpu_uuids": eligible,
             "idle_retention": retention,
             "idle_vram_mib": mib,
+            "idle_signal_mode": mode,
         }
-        with self._db(write=True) as db:
-            current = self._policy(db, "desired")
-            if expected != (current.revision if current else None):
-                raise PolicyConflict("Desired GPU booking policy revision changed")
-            if current is None or dataclasses.asdict(current) != {**settings, "revision": expected}:
-                revision = db.execute(
-                    "INSERT INTO policies(created_at, settings) VALUES (?, ?)",
-                    (time.time(), json.dumps(settings)),
-                ).lastrowid
-                db.execute("UPDATE policy_state SET desired_revision=? WHERE id=1", (revision,))
-            return self._describe_policy(db)
 
     @staticmethod
     def _booking(row: sqlite3.Row) -> Booking:

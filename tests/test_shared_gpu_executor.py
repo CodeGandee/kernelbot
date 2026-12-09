@@ -16,9 +16,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
 from libkernelbot.consts import SubmissionMode, register_gpu
 from libkernelbot.gpu_executor import CleanupUncertain, DeviceContention, GpuExecutor
+from libkernelbot.gpu_lease_backend import StandaloneLeaseBackend
 from libkernelbot.launchers.shared_gpu import SharedGpuLauncher, register_shared_gpu_launcher
 from libkernelbot.run_eval import EvalResult, FullResult, RunResult, SystemInfo
 
@@ -369,12 +369,12 @@ def booking_executor(tmp_path, monkeypatch):
     stop_times = []
     pid = 1
 
-    def start(device, mib, record):
+    def start(device, mib, record, *, mode="vram"):
         nonlocal pid
         pid += 1
         evidence = {
             "uuid": device, "mib": mib, "pid": pid, "boot_id": "boot", "start_ticks": 1,
-            "confirmed": False,
+            "confirmed": False, "mode": mode,
         }
         record(evidence)
         owners[device] = {**evidence, "confirmed": True}
@@ -388,11 +388,12 @@ def booking_executor(tmp_path, monkeypatch):
 
     def inspect(device, owner):
         if owners.get(device) == owner:
-            return "ready"
+            return "external" if device in foreign else "ready"
         return "absent" if device not in owners else "uncertain"
 
     monkeypatch.setattr(gpu_idle_vram, "start", start)
     monkeypatch.setattr(gpu_idle_vram, "stop", stop)
+    monkeypatch.setattr(gpu_idle_vram, "stop_owned_worker", stop, raising=False)
     monkeypatch.setattr(gpu_idle_vram, "inspect", inspect)
 
     def make():
@@ -456,7 +457,7 @@ def test_timed_booking_handoff_and_drain_after_restart(booking_executor, tmp_pat
     }
     req = request_for("one", hold=True)
     req2 = {**req, "devices": {"one": [GPU2]}}
-    original_probe = executor.probe
+    original_probe = executor.lease_backend.probe
     pending_vram_samples = {GPU, GPU2}
 
     def delayed_vram_accounting(device):
@@ -465,7 +466,7 @@ def test_timed_booking_handoff_and_drain_after_restart(booking_executor, tmp_pat
             return 5, False, {"compute_pids": [], "utilization": 0, "used_mib": 300}
         return original_probe(device)
 
-    executor.probe = delayed_vram_accounting
+    executor.lease_backend.probe = delayed_vram_accounting
     first = rpc(executor, "claim", "a", req)
     second = rpc(executor, "claim", "b", req2)
     assert first["state"] == second["state"] == "running"
@@ -518,7 +519,57 @@ def test_project_lease_wins_before_booking(booking_executor):
     make, owners, _, _ = booking_executor
     executor = make()
     stage_booking_policy(executor)
-    with executor._device_lock(GPU) as held:
+    with executor.lease_backend._device_lock(GPU) as held:
         assert held is not None
         assert booking_states(executor.recheck_bookings([[GPU, GPU2]])) == {GPU2: "booked"}
     assert set(owners) == {GPU2}
+
+
+def test_standalone_pick_idle_and_pinned_use_different_eligible_sets(tmp_path, monkeypatch):
+    monkeypatch.setattr("libkernelbot.gpu_lease_backend._discover_devices", lambda: [GPU, GPU2])
+
+    def probe(device):
+        return (0, False) if device == GPU else (1, True)
+
+    idle = StandaloneLeaseBackend(tmp_path, tmp_path / "locks", "auto", probe, booking_enabled=False)
+    pinned = StandaloneLeaseBackend(
+        tmp_path, tmp_path / "locks", [GPU], probe, booking_enabled=False, mode="pinned",
+    )
+    assert [(row.device, row.available) for row in idle.inventory()] == [(GPU, False), (GPU2, True)]
+    assert [(row.device, row.available) for row in pinned.inventory()] == [(GPU, False)]
+    deadline = time.time() + 10
+    with idle.acquire([GPU, GPU2], "idle", deadline) as lease:
+        assert lease is not None and lease.device == GPU2
+    with idle.acquire([GPU], "restricted", deadline) as lease:
+        assert lease is None
+    with pinned.acquire([GPU, GPU2], "pinned", deadline) as lease:
+        assert lease is None
+
+
+def test_booked_takeover_yields_owned_signal_and_replaces_it_without_demand(booking_executor):
+    make, owners, foreign, _ = booking_executor
+    executor = make()
+    stage_booking_policy(executor, limit=1)
+    assert booking_states(executor.recheck_bookings([[GPU, GPU2]])) == {GPU: "booked"}
+
+    foreign.add(GPU)
+    assert booking_states(executor.recheck_bookings([])) == {GPU2: "booked"}
+    assert foreign == {GPU}
+    assert set(owners) == {GPU2}
+
+    foreign.clear()
+    stage_booking_policy(executor, limit=2)
+    assert booking_states(executor.recheck_bookings([[GPU]])) == {GPU2: "booked"}
+
+
+def test_booked_takeover_keeps_vacated_slot_until_an_alternate_is_idle(booking_executor):
+    make, owners, foreign, _ = booking_executor
+    executor = make()
+    stage_booking_policy(executor, limit=1)
+    assert booking_states(executor.recheck_bookings([[GPU]])) == {GPU: "booked"}
+
+    foreign.update((GPU, GPU2))
+    assert booking_states(executor.recheck_bookings([])) == {}
+    assert owners == {}
+    foreign.remove(GPU2)
+    assert booking_states(executor.recheck_bookings([])) == {GPU2: "booked"}
