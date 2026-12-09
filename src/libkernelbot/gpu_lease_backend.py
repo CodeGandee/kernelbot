@@ -35,6 +35,59 @@ _QUEUE_POLL_S = 0.2
 _LOG = logging.getLogger(__name__)
 
 
+@contextlib.contextmanager
+def judge_admission(
+    socket_path: Path,
+    limit: int | None,
+    deadline: float,
+    cancelled: Callable[[], bool] | None = None,
+) -> Iterator[bool]:
+    """Bound concurrent judge operations before they request GPU leases.
+
+    Parameters
+    ----------
+    socket_path
+        Canonical host administrator socket shared by judge consumers.
+    limit
+        Host-wide operation limit, or ``None`` for unrestricted admission.
+    deadline
+        Absolute Unix time at which waiting must end.
+    cancelled
+        Optional cancellation predicate.
+
+    Yields
+    ------
+    bool
+        Whether admission was acquired. The slot lasts through the context.
+    """
+    if limit is None:
+        yield True
+        return
+    if type(limit) is not int or limit < 1:
+        raise ValueError("Judge concurrency limit must be a positive integer")
+    directory = socket_path.resolve().parent / ".judge-admission"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    while time.time() < deadline and not (cancelled and cancelled()):
+        for index in range(limit):
+            descriptor = os.open(
+                directory / f"{socket_path.name}.{index}.lock",
+                os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
+                0o600,
+            )
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(descriptor)
+                continue
+            try:
+                yield True
+            finally:
+                os.close(descriptor)
+            return
+        time.sleep(min(0.05, max(0.0, deadline - time.time())))
+    yield False
+
+
 @dataclasses.dataclass(frozen=True)
 class HostGpuInventory:
     """An advisory observation of an eligible GPU.
@@ -137,7 +190,9 @@ def gpu_probe(device: str) -> tuple[int, bool, Json]:
         text=True,
         timeout=5,
     ).strip()
-    compute_pids = [] if pids in {"", "No running processes found"} else list(map(int, pids.splitlines()))
+    compute_pids = (
+        [] if pids in {"", "No running processes found"} else list(map(int, pids.splitlines()))
+    )
     baseline = {"utilization": int(usage), "used_mib": int(memory), "compute_pids": compute_pids}
     return int(index), not compute_pids and int(usage) == 0 and int(memory) <= 4, baseline
 
@@ -161,9 +216,15 @@ def _allocate_for_demand(
     reserve: Callable[[str], bool],
 ) -> None:
     used: set[str] = set()
-    reusable = {booking.gpu_uuid for booking in existing if booking.state == "booked" and booking.attempt_id is None}
+    reusable = {
+        booking.gpu_uuid
+        for booking in existing
+        if booking.state == "booked" and booking.attempt_id is None
+    }
     occupied = {booking.gpu_uuid for booking in existing} - reusable
-    choices = ([device for device in devices if device in job and device not in occupied] for job in demand)
+    choices = (
+        [device for device in devices if device in job and device not in occupied] for job in demand
+    )
     for job in sorted(choices, key=len):
         for device in sorted(job, key=lambda uuid: uuid not in reusable):
             if device not in used and (device in reusable or reserve(device)):
@@ -202,14 +263,22 @@ class CanhazgpuLeaseBackend:
         Operator-configured physical UUIDs, or the arbiter's eligible pool.
     cancelled
         Optional notification that the owning attempt no longer needs a GPU.
+    judge_concurrency_limit
+        Optional host-wide admission limit shared with other judge consumers.
     """
 
     def __init__(
-        self, socket_path: Path, devices: DeviceSelection, *, cancelled: Callable[[], bool] | None = None
+        self,
+        socket_path: Path,
+        devices: DeviceSelection,
+        *,
+        cancelled: Callable[[], bool] | None = None,
+        judge_concurrency_limit: int | None = None,
     ) -> None:
         self.socket_path = socket_path
         self.devices = devices
         self.cancelled = cancelled
+        self.judge_concurrency_limit = judge_concurrency_limit
 
     @property
     def bookings(self) -> None:
@@ -294,15 +363,28 @@ class CanhazgpuLeaseBackend:
         self, allowed: Collection[str], attempt_id: str, queue_deadline: float
     ) -> Iterator[CanhazgpuLease | None]:
         """Acquire a strict clean judge grant from the calling process."""
-        eligible = sorted(set(allowed) if self.devices == "auto" else set(self.devices).intersection(allowed))
-        lease = self._claim(eligible, attempt_id, queue_deadline) if eligible else None
-        yield lease
+        eligible = sorted(
+            set(allowed) if self.devices == "auto" else set(self.devices).intersection(allowed)
+        )
+        with judge_admission(
+            self.socket_path, self.judge_concurrency_limit, queue_deadline, self.cancelled
+        ) as admitted:
+            lease = (
+                self._claim(eligible, attempt_id, queue_deadline) if admitted and eligible else None
+            )
+            yield lease
 
-    def _claim(self, eligible: list[str], attempt_id: str, queue_deadline: float) -> CanhazgpuLease | None:
+    def _claim(
+        self, eligible: list[str], attempt_id: str, queue_deadline: float
+    ) -> CanhazgpuLease | None:
         wait = queue_deadline - time.time()
         if wait <= 0:
             return None
-        request_id = f"kb:{attempt_id}" if len(attempt_id) <= 125 else hashlib.sha256(attempt_id.encode()).hexdigest()
+        request_id = (
+            f"kb:{attempt_id}"
+            if len(attempt_id) <= 125
+            else hashlib.sha256(attempt_id.encode()).hexdigest()
+        )
         params = {
             "request_id": request_id,
             "count": 1,
@@ -375,14 +457,21 @@ class CanhazgpuLeaseBackend:
         if not self._can_continue_claim(queue_deadline):
             return True, None
         device, index = self._grant_device(result, eligible)
-        return True, self._confirm_lease(token, device, index, pending.acquired_at, pending.acquired_boot_ns)
+        return True, self._confirm_lease(
+            token, device, index, pending.acquired_at, pending.acquired_boot_ns
+        )
 
     @staticmethod
     def _grant_device(result: Json, eligible: list[str]) -> tuple[str, int]:
         ids, uuids = result.get("ids"), result.get("uuids")
         if (
-            not isinstance(ids, list) or len(ids) != 1 or type(ids[0]) is not int or ids[0] < 0
-            or not isinstance(uuids, list) or len(uuids) != 1 or uuids[0] not in eligible
+            not isinstance(ids, list)
+            or len(ids) != 1
+            or type(ids[0]) is not int
+            or ids[0] < 0
+            or not isinstance(uuids, list)
+            or len(uuids) != 1
+            or uuids[0] not in eligible
         ):
             raise ArbiterError("Arbiter granted a GPU outside the attempt allowlist")
         return uuids[0], ids[0]
@@ -399,7 +488,11 @@ class CanhazgpuLeaseBackend:
         row = rows[0]
         if row.get("gpu_uuid") != device or row.get("gpu_id") != index:
             raise ArbiterError("Arbiter telemetry differs from the granted physical GPU")
-        memory, utilization, pids = row.get("memory_used_mib"), row.get("utilization_pct"), row.get("processes")
+        memory, utilization, pids = (
+            row.get("memory_used_mib"),
+            row.get("utilization_pct"),
+            row.get("processes"),
+        )
         if type(memory) is not int or type(utilization) is not int or not isinstance(pids, list):
             raise ArbiterError("Incomplete arbiter idle telemetry for the granted GPU")
         if not 0 <= memory <= 4 or utilization != 0 or pids:
@@ -413,10 +506,14 @@ class CanhazgpuLeaseBackend:
         result = self._call("heartbeat", grant=lease.grant)
         return isinstance(result, dict) and result.get("active") is True
 
-    def release(self, lease: CanhazgpuLease, *, degraded: bool, timeout: float = _RPC_TIMEOUT_S) -> bool:
+    def release(
+        self, lease: CanhazgpuLease, *, degraded: bool, timeout: float = _RPC_TIMEOUT_S
+    ) -> bool:
         """Complete a grant after evaluation cleanup."""
         result = self._call(
-            "complete", timeout=min(timeout, _RPC_TIMEOUT_S), grant=lease.grant,
+            "complete",
+            timeout=min(timeout, _RPC_TIMEOUT_S),
+            grant=lease.grant,
             quality="degraded" if degraded else "good",
         )
         if not isinstance(result, dict) or type(result.get("active")) is not bool:
@@ -490,8 +587,14 @@ class StandaloneLeaseBackend:
         self.probe = probe
         self._external_busy_until: dict[str, float] = {}
         self._replacement_slots = 0
-        self.lock_dir.mkdir(parents=True, mode=0o755 if self.mode == "booked" else 0o777, exist_ok=True)
-        self.bookings = BookingRegistry(self.lock_dir, devices) if self.mode == "booked" and devices != "auto" else None
+        self.lock_dir.mkdir(
+            parents=True, mode=0o755 if self.mode == "booked" else 0o777, exist_ok=True
+        )
+        self.bookings = (
+            BookingRegistry(self.lock_dir, devices)
+            if self.mode == "booked" and devices != "auto"
+            else None
+        )
 
     def _devices(self) -> list[str]:
         return _discover_devices() if self.devices == "auto" else self.devices
@@ -511,7 +614,11 @@ class StandaloneLeaseBackend:
                     and booking.state == "booked"
                     and booking.attempt_id is None
                     and booking.boot_id == self.bookings.boot_id
-                    and (idle if booking.owner is None else gpu_idle_vram.inspect(device, booking.owner) == "ready")
+                    and (
+                        idle
+                        if booking.owner is None
+                        else gpu_idle_vram.inspect(device, booking.owner) == "ready"
+                    )
                 )
             with self._device_lock(device) as descriptor:
                 available = idle and descriptor is not None and not self._held(device)
@@ -523,7 +630,9 @@ class StandaloneLeaseBackend:
         self, allowed: Collection[str], attempt_id: str, queue_deadline: float
     ) -> Iterator[StandaloneGpuLease | None]:
         """Claim the first clean eligible GPU and hold its flock through handoff."""
-        gate = self.bookings.gate(exclusive=False) if self.bookings else contextlib.nullcontext(True)
+        gate = (
+            self.bookings.gate(exclusive=False) if self.bookings else contextlib.nullcontext(True)
+        )
         with gate as entered:
             if entered:
                 yield from self._acquire(allowed, attempt_id, queue_deadline)
@@ -667,9 +776,13 @@ class StandaloneLeaseBackend:
             return False
         if row.get("state") == "absent":
             return not (root / "input.json").exists()
-        return row.get("state") in {"completed", "failed", "timed_out", "cancelled", "contended"} and not row.get(
-            "cleanup_uncertain"
-        )
+        return row.get("state") in {
+            "completed",
+            "failed",
+            "timed_out",
+            "cancelled",
+            "contended",
+        } and not row.get("cleanup_uncertain")
 
     def _clear_idle_vram(self, booking: Booking, *, publish: bool = False) -> Booking | None:
         assert self.bookings is not None
@@ -735,7 +848,8 @@ class StandaloneLeaseBackend:
         if self.bookings is None:
             return None
         if not isinstance(demand, list) or any(
-            not isinstance(job, list) or not all(isinstance(device, str) for device in job) for job in demand
+            not isinstance(job, list) or not all(isinstance(device, str) for device in job)
+            for job in demand
         ):
             raise ValueError("GPU booking demand must contain lists of eligible UUIDs")
         with self.bookings.gate(exclusive=True) as entered, contextlib.ExitStack() as locks:
@@ -758,8 +872,16 @@ class StandaloneLeaseBackend:
         configured = set(self._devices())
         devices = [device for device in policy.eligible_gpu_uuids if device in configured]
         demanded = {device for candidates in demand for device in candidates if device in devices}
-        locked = {row.gpu_uuid for row in existing if locks.enter_context(self._device_lock(row.gpu_uuid)) is not None}
-        clean = {row.gpu_uuid for row in existing if row.gpu_uuid in locked and self._attempt_cleared(row)}
+        locked = {
+            row.gpu_uuid
+            for row in existing
+            if locks.enter_context(self._device_lock(row.gpu_uuid)) is not None
+        }
+        clean = {
+            row.gpu_uuid
+            for row in existing
+            if row.gpu_uuid in locked and self._attempt_cleared(row)
+        }
         keep = self._retained_bookings(policy, existing, devices, demanded, clean)
         takeovers = self._yield_external_bookings(existing, clean)
         displaced = {row.gpu_uuid for row in takeovers}
@@ -771,22 +893,33 @@ class StandaloneLeaseBackend:
         self._book_waiting_devices(policy, demand, devices)
         self.bookings.publish(policy, releases)
 
-    def _yield_external_bookings(self, existing: list[Booking], candidates: set[str]) -> list[Booking]:
+    def _yield_external_bookings(
+        self, existing: list[Booking], candidates: set[str]
+    ) -> list[Booking]:
         assert self.bookings is not None
         releases = []
         for booking in existing:
             device, owner = booking.gpu_uuid, booking.owner
             if device not in candidates:
                 continue
-            if booking.state == "draining" and booking.reason == "External takeover" and owner is None:
+            if (
+                booking.state == "draining"
+                and booking.reason == "External takeover"
+                and owner is None
+            ):
                 releases.append(booking)
                 continue
             if owner is not None:
-                if gpu_idle_vram.inspect(device, owner) != "external" or not gpu_idle_vram.stop_owned_worker(
-                    device, owner,
+                if gpu_idle_vram.inspect(
+                    device, owner
+                ) != "external" or not gpu_idle_vram.stop_owned_worker(
+                    device,
+                    owner,
                 ):
                     continue
-            elif booking.state not in {"booked", "evaluating"} or not self._occupied_without_worker(device):
+            elif booking.state not in {"booked", "evaluating"} or not self._occupied_without_worker(
+                device
+            ):
                 continue
             self._external_busy_until[device] = time.monotonic() + _TAKEOVER_COOLDOWN_S
             row = dataclasses.replace(
@@ -822,8 +955,10 @@ class StandaloneLeaseBackend:
     ) -> set[str]:
         active = any(row.attempt_id is not None and row.gpu_uuid not in clean for row in existing)
         keep = [
-            row for row in existing
-            if row.gpu_uuid in devices and (row.state != "draining" or row.reason == "External takeover")
+            row
+            for row in existing
+            if row.gpu_uuid in devices
+            and (row.state != "draining" or row.reason == "External takeover")
         ]
         keep.sort(key=lambda row: (row.gpu_uuid in clean, row.gpu_uuid not in demanded))
         keep_devices = {row.gpu_uuid for row in keep[: policy.limit]}
@@ -867,7 +1002,8 @@ class StandaloneLeaseBackend:
                     )
                 )
             elif row.owner is not None and (
-                policy.idle_retention == "release" or row.owner["mib"] != policy.idle_vram_mib
+                policy.idle_retention == "release"
+                or row.owner["mib"] != policy.idle_vram_mib
                 or row.owner.get("mode", "vram") != policy.idle_signal_mode
             ):
                 self.bookings.save(
@@ -890,7 +1026,9 @@ class StandaloneLeaseBackend:
         # Keep verified removals excluded until publication under their locks.
         capacity = policy.limit - len(existing)
         now = time.monotonic()
-        self._external_busy_until = {uuid: until for uuid, until in self._external_busy_until.items() if until > now}
+        self._external_busy_until = {
+            uuid: until for uuid, until in self._external_busy_until.items() if until > now
+        }
         if policy.idle_retention == "release" and not demand:
             self._replacement_slots = 0
         else:
