@@ -8,6 +8,8 @@ import fcntl
 import hashlib
 import json
 import os
+import pwd
+import socket
 import sqlite3
 import subprocess
 import time
@@ -23,8 +25,12 @@ from libkernelbot.watchdog import boot_time_ns
 Json = dict[str, Any]
 GpuProbe = Callable[[str], tuple[int, bool] | tuple[int, bool, Json]]
 StandaloneMode = Literal["pick_idle", "pinned", "booked"]
+LeaseBackendName = Literal["canhazgpu", "standalone"]
 DeviceSelection = list[str] | Literal["auto"]
 _TAKEOVER_COOLDOWN_S = 30.0
+_RPC_TIMEOUT_S = 5.0
+_RPC_FRAME_LIMIT = 1024 * 1024
+_QUEUE_POLL_S = 0.2
 
 
 @dataclasses.dataclass(frozen=True)
@@ -80,6 +86,19 @@ class StandaloneGpuLease(HostGpuLease):
 
     marker: Path
     descriptor: int
+
+
+@dataclasses.dataclass(frozen=True)
+class CanhazgpuLease(HostGpuLease):
+    """An arbiter claim owned by the attempt supervisor.
+
+    Attributes
+    ----------
+    grant
+        Private token for updates from the owning process.
+    """
+
+    grant: str
 
 
 class HostGpuLeaseBackend(Protocol):
@@ -148,6 +167,255 @@ def _allocate_for_demand(
             if device not in used and (device in reusable or reserve(device)):
                 used.add(device)
                 break
+
+
+class ArbiterError(RuntimeError):
+    """The allocator rejected a request or returned an invalid result."""
+
+
+@dataclasses.dataclass
+class _PendingClaim:
+    grant: str = ""
+    attempted: bool = False
+    acquired_at: float = 0.0
+    acquired_boot_ns: int = 0
+
+
+class CanhazgpuLeaseBackend:
+    """Lease GPUs through the local arbiter's administrator socket.
+
+    Parameters
+    ----------
+    socket_path
+        Trusted host-local administrator socket.
+    devices
+        Operator-configured physical UUIDs, or the arbiter's eligible pool.
+    cancelled
+        Optional notification that the owning attempt no longer needs a GPU.
+    """
+
+    def __init__(
+        self, socket_path: Path, devices: DeviceSelection, *, cancelled: Callable[[], bool] | None = None
+    ) -> None:
+        self.socket_path = socket_path
+        self.devices = devices
+        self.cancelled = cancelled
+
+    @property
+    def bookings(self) -> None:
+        """Coordinated mode has no local booking registry."""
+        return None
+
+    def inventory(self) -> list[HostGpuInventory]:
+        """Read advisory judge capacity from the host allocator."""
+        try:
+            result = self._call("status")
+            if not isinstance(result, list):
+                raise ArbiterError("Invalid arbiter inventory")
+            peer = pwd.getpwuid(os.geteuid()).pw_name
+            rows = []
+            for row in result:
+                if not isinstance(row, dict):
+                    raise ArbiterError("Invalid arbiter inventory row")
+                uuid, index = row.get("uuid"), row.get("gpu_id")
+                if not isinstance(uuid, str) or type(index) is not int or index < 0:
+                    continue
+                if self.devices != "auto" and uuid not in self.devices:
+                    continue
+                pin = row.get("pin") or {}
+                if not isinstance(pin, dict):
+                    raise ArbiterError("Invalid arbiter device pin")
+                eligible = pin.get("role") in (None, "judge") and pin.get("owner") in (None, peer)
+                available = (
+                    eligible
+                    and row.get("device_state") in ("IDLE", "STANDBY")
+                    and type(row.get("memory_used_mib")) is int
+                    and type(row.get("signal_mib")) is int
+                    and row.get("memory_used_mib", 5) - row.get("signal_mib", 0) <= 4
+                    and row.get("utilization") == 0
+                )
+                rows.append(HostGpuInventory(uuid, index, available, None))
+        except (ArbiterError, KeyError, OSError, ValueError):
+            return []
+        else:
+            return rows
+
+    def booking_policy(self, payload: Json | None = None) -> Json:
+        """Report that standalone booking policies do not apply."""
+        return {"error": "unavailable", "detail": "The host arbiter owns GPU reservations"}
+
+    def gpu_bookings(self) -> None:
+        """Report that standalone bookings do not apply."""
+
+    def recheck_bookings(self, demand: list[list[str]]) -> None:
+        """Leave coordinated reservations to the host arbiter."""
+
+    def _call(self, operation: str, *, timeout: float = _RPC_TIMEOUT_S, **params: object) -> Any:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(timeout)
+            connection.connect(str(self.socket_path))
+            data = {"version": 1, "operation": operation, "params": params}
+            connection.sendall(json.dumps(data, allow_nan=False).encode() + b"\n")
+            with connection.makefile("rb") as reader:
+                frame = reader.readline(_RPC_FRAME_LIMIT + 1)
+        if not frame:
+            raise ConnectionError("The arbiter disconnected before replying")
+        if len(frame) > _RPC_FRAME_LIMIT or not frame.endswith(b"\n"):
+            raise ArbiterError("Invalid arbiter response framing")
+        try:
+            reply = json.loads(frame)
+            if reply["version"] != 1 or type(reply["ok"]) is not bool:
+                raise ValueError("Invalid response envelope")
+            if not reply["ok"]:
+                raise ArbiterError(str(reply.get("error", "The arbiter rejected the operation")))
+            return reply["result"]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ArbiterError("Invalid arbiter response") from exc
+
+    @contextlib.contextmanager
+    def acquire(
+        self, allowed: Collection[str], attempt_id: str, queue_deadline: float
+    ) -> Iterator[CanhazgpuLease | None]:
+        """Acquire a strict clean judge grant from the calling process."""
+        eligible = sorted(set(allowed) if self.devices == "auto" else set(self.devices).intersection(allowed))
+        lease = self._claim(eligible, attempt_id, queue_deadline) if eligible else None
+        yield lease
+
+    def _claim(self, eligible: list[str], attempt_id: str, queue_deadline: float) -> CanhazgpuLease | None:
+        wait = queue_deadline - time.time()
+        if wait <= 0:
+            return None
+        request_id = f"kb:{attempt_id}" if len(attempt_id) <= 125 else hashlib.sha256(attempt_id.encode()).hexdigest()
+        params = {
+            "request_id": request_id,
+            "count": 1,
+            "eligible_uuids": eligible,
+            "kind": "run",
+            "role": "judge",
+            "idle_profile": "strict",
+            "clean_vram": True,
+            "wait": wait,
+        }
+        pending = _PendingClaim()
+        lease = None
+        try:
+            while self._can_continue_claim(queue_deadline):
+                pending.attempted = True
+                try:
+                    done, lease = self._poll_claim(params, pending, eligible, queue_deadline)
+                except OSError:
+                    # The original request ID can recover a reply lost at daemon restart.
+                    done = False
+                if done:
+                    if not self._can_continue_claim(queue_deadline):
+                        lease = None
+                    return lease
+                time.sleep(min(_QUEUE_POLL_S, max(0, queue_deadline - time.time())))
+        finally:
+            # No workload has received this grant. If a reply was lost before
+            # we learnt the token, cancel also unwinds an unattached grant.
+            if lease is None and pending.attempted:
+                with contextlib.suppress(ArbiterError, OSError):
+                    if pending.grant:
+                        self.abort(pending.grant)
+                    else:
+                        self._call("cancel", request_id=request_id)
+        return None
+
+    def _can_continue_claim(self, queue_deadline: float) -> bool:
+        return time.time() < queue_deadline and not (self.cancelled and self.cancelled())
+
+    def _poll_claim(
+        self, params: Json, pending: _PendingClaim, eligible: list[str], queue_deadline: float
+    ) -> tuple[bool, CanhazgpuLease | None]:
+        remaining = queue_deadline - time.time()
+        if remaining <= 0:
+            return True, None
+        result = self._call("claim", timeout=min(_RPC_TIMEOUT_S, remaining), **params)
+        if not isinstance(result, dict):
+            raise ArbiterError("Invalid arbiter claim response")
+        state = result.get("state")
+        if state == "waiting":
+            return False, None
+        if state in ("busy", "expired", "stopped", "cancelled"):
+            return True, None
+        token = result.get("grant")
+        if state != "granted" or not isinstance(token, str) or not token:
+            raise ArbiterError("Invalid arbiter claim state")
+        if not pending.grant:
+            pending.grant = token
+            pending.acquired_at, pending.acquired_boot_ns = time.time(), boot_time_ns()
+        elif token != pending.grant:
+            raise ArbiterError("The arbiter changed the grant for the same attempt")
+        if not self._can_continue_claim(queue_deadline):
+            return True, None
+        device, index = self._grant_device(result, eligible)
+        return True, self._confirm_lease(token, device, index, pending.acquired_at, pending.acquired_boot_ns)
+
+    @staticmethod
+    def _grant_device(result: Json, eligible: list[str]) -> tuple[str, int]:
+        ids, uuids = result.get("ids"), result.get("uuids")
+        if (
+            not isinstance(ids, list) or len(ids) != 1 or type(ids[0]) is not int or ids[0] < 0
+            or not isinstance(uuids, list) or len(uuids) != 1 or uuids[0] not in eligible
+        ):
+            raise ArbiterError("Arbiter granted a GPU outside the attempt allowlist")
+        return uuids[0], ids[0]
+
+    def _confirm_lease(
+        self, grant: str, device: str, index: int, acquired_at: float, acquired_boot_ns: int
+    ) -> CanhazgpuLease | None:
+        result = self._call("check_contention", grant=grant)
+        if not isinstance(result, dict) or result.get("active") is not True:
+            raise ArbiterError("The new arbiter grant could not be verified")
+        rows = result.get("devices")
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            raise ArbiterError("The new grant has no physical device telemetry")
+        row = rows[0]
+        if row.get("gpu_uuid") != device or row.get("gpu_id") != index:
+            raise ArbiterError("Arbiter telemetry differs from the granted physical GPU")
+        memory, utilization, pids = row.get("memory_used_mib"), row.get("utilization_pct"), row.get("processes")
+        if type(memory) is not int or type(utilization) is not int or not isinstance(pids, list):
+            raise ArbiterError("Incomplete arbiter idle telemetry for the granted GPU")
+        if not 0 <= memory <= 4 or utilization != 0 or pids:
+            self.report_contention(device, "GPU ceased to be idle before KernelBot evaluation")
+            return None
+        baseline = {"used_mib": memory, "utilization": utilization, "compute_pids": []}
+        return CanhazgpuLease(device, index, acquired_at, acquired_boot_ns, baseline, grant)
+
+    def heartbeat(self, lease: CanhazgpuLease) -> bool:
+        """Renew an active grant and report whether the allocator still owns it."""
+        result = self._call("heartbeat", grant=lease.grant)
+        return isinstance(result, dict) and result.get("active") is True
+
+    def release(self, lease: CanhazgpuLease, *, degraded: bool) -> bool:
+        """Complete a grant after evaluation cleanup."""
+        result = self._call("complete", grant=lease.grant, quality="degraded" if degraded else "good")
+        return isinstance(result, dict) and result.get("active") is True
+
+    def abort(self, grant: str) -> None:
+        """Release a grant that never started a workload."""
+        self._call("abort", grant=grant)
+
+    def report_contention(self, device: str, reason: str) -> None:
+        """Put a contended device in cooldown before relinquishing the grant."""
+        result = self._call("report_contention", gpu_uuid=device, reason=reason)
+        if not isinstance(result, dict) or all(
+            not isinstance(rows := result.get(key), list) or device not in rows
+            for key in ("marked", "skipped_fenced")
+        ):
+            raise ArbiterError("The arbiter did not acknowledge the device cooldown")
+
+    def fence(self, device: str, reason: str, *, owner: str) -> None:
+        """Withhold a device until its independent cleanup hold is resolved."""
+        result = self._call("fence", gpu_uuid=device, reason=reason, owner=owner)
+        if (
+            not isinstance(result, dict)
+            or result.get("gpu_uuid") != device
+            or result.get("status") != "FENCED"
+            or result.get("owner") != owner
+        ):
+            raise ArbiterError("The arbiter did not acknowledge the owner-scoped device fence")
 
 
 class StandaloneLeaseBackend:
@@ -598,11 +866,10 @@ class StandaloneLeaseBackend:
             _allocate_for_demand(demand, devices, existing, reserve)
         occupied = {row.gpu_uuid for row in existing}
         occupied.update(row.gpu_uuid for row in self.bookings.list_bookings())
-        for device in devices:
+        for device in (device for device in devices if device not in occupied):
             if not self._replacement_slots or capacity <= 0:
                 break
-            if device not in occupied:
-                reserve(device)
+            reserve(device)
 
     def _prepare_booked_gpu(self, device: str, policy: BookingPolicy) -> Booking | None:
         assert self.bookings is not None

@@ -133,6 +133,7 @@ async def test_handle_submission(bot: backend.KernelBackend, task_directory):
         "arch": "80",
         "benchmark_timeout": 180,
         "benchmarks": [{"dtype": "float32", "input_size": 10000}],
+        "extension_data": {},
         "lang": "py",
         "main": "kernel.py",
         "mode": "leaderboard",
@@ -141,6 +142,7 @@ async def test_handle_submission(bot: backend.KernelBackend, task_directory):
         "ranking_by": "geom",
         "seed": None,
         "sources": {"kernel.py": "def kernel(): pass", "submission.py": "pass"},
+        "submission_id": -1,
         "test_timeout": 120,
         "tests": [{"dtype": "float32", "input_size": 1000}],
     }
@@ -187,6 +189,7 @@ async def test_submit_leaderboard(bot: backend.KernelBackend, task_directory):
         "arch": "80",
         "benchmark_timeout": 180,
         "benchmarks": [{"dtype": "float32", "input_size": 10000}],
+        "extension_data": {},
         "lang": "py",
         "main": "kernel.py",
         "mode": "leaderboard",
@@ -195,6 +198,7 @@ async def test_submit_leaderboard(bot: backend.KernelBackend, task_directory):
         "ranking_by": "geom",
         "seed": 1337,
         "sources": {"kernel.py": "def kernel(): pass", "submission.py": "pass"},
+        "submission_id": s_id,
         "test_timeout": 120,
         "tests": [{"dtype": "float32", "input_size": 1000}],
     }

@@ -24,10 +24,14 @@ from typing import Any
 
 from libkernelbot.gpu_bookings import BookingRegistry
 from libkernelbot.gpu_lease_backend import (
+    ArbiterError,
+    CanhazgpuLease,
+    CanhazgpuLeaseBackend,
     DeviceSelection,
     GpuProbe,
     HostGpuInventory,
     HostGpuLease,
+    LeaseBackendName,
     StandaloneGpuLease,
     StandaloneLeaseBackend,
     StandaloneMode,
@@ -43,6 +47,10 @@ Json = dict[str, Any]
 EvaluatePass = Callable[[Json, Json], FullResult]
 _GPU_UUID = re.compile(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _ATTEMPT = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_LAUNCH_REPLY_S = 1.0
+_MULTI_HOST_CLAIM_S = 3.0
+_HEARTBEAT_S = 2.0
+_HEARTBEAT_GRACE_S = 8.0
 
 
 class DeviceContention(RuntimeError):
@@ -142,6 +150,8 @@ class GpuExecutor:
         Enable the authoritative GPU booking policy in this lock namespace.
     standalone_mode
         Select opportunistic discovery, static pinning, or local bookings.
+    lease_backend, canhazgpu_admin_socket
+        Select local standalone arbitration or the coordinated administrator socket.
     """
 
     def __init__(
@@ -156,6 +166,8 @@ class GpuExecutor:
         watchdog_socket: str | Path | None = None,
         booking_enabled: bool = False,
         standalone_mode: StandaloneMode | None = None,
+        lease_backend: LeaseBackendName = "standalone",
+        canhazgpu_admin_socket: str | Path | None = None,
     ) -> None:
         if not host or (devices != "auto" and any(not _GPU_UUID.fullmatch(uuid) for uuid in devices)):
             raise ValueError("Configured host and physical GPU UUIDs are required")
@@ -167,10 +179,18 @@ class GpuExecutor:
         self.watchdog_socket = Path(watchdog_socket) if watchdog_socket else None
         self.revision = _source_revision()
         self.state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-        self.lease_backend = StandaloneLeaseBackend(
-            self.state_dir, self.lock_dir, self.devices, probe,
-            booking_enabled=booking_enabled, mode=standalone_mode,
-        )
+        self.lease_backend: StandaloneLeaseBackend | CanhazgpuLeaseBackend
+        if lease_backend == "canhazgpu":
+            if not canhazgpu_admin_socket or booking_enabled or standalone_mode is not None:
+                raise ValueError("Coordinated GPU leasing requires only the arbiter administrator socket")
+            self.lease_backend = CanhazgpuLeaseBackend(Path(canhazgpu_admin_socket).resolve(), self.devices)
+        elif lease_backend == "standalone" and canhazgpu_admin_socket is None:
+            self.lease_backend = StandaloneLeaseBackend(
+                self.state_dir, self.lock_dir, self.devices, probe,
+                booking_enabled=booking_enabled, mode=standalone_mode,
+            )
+        else:
+            raise ValueError("Invalid GPU lease backend configuration")
 
     @property
     def bookings(self) -> BookingRegistry | None:
@@ -215,24 +235,32 @@ class GpuExecutor:
             if op == "claim":
                 result = self._claim(root, identity, payload["request"])
                 if result is not None:
-                    return result
-                state = "busy"
+                    record = result
+                else:
+                    record = {**identity, "state": "busy"}
+                    _write(status_path, record)
             elif op == "cancel":
-                state = "cancelled"
+                return _state(root, identity, "cancelled")
             else:
                 # Fence delayed claim RPCs after an authoritative absence check.
-                state = "absent"
-            record = {**identity, "state": state}
-            _write(status_path, record)
-            return record
+                return _state(root, identity, "absent")
+        if record["state"] == "claiming":
+            deadline = time.monotonic() + _LAUNCH_REPLY_S
+            while record["state"] == "claiming" and time.monotonic() < deadline:
+                time.sleep(0.025)
+                # Atomic replacement permits nonblocking observation until the
+                # child has acknowledged placement or queued with the allocator.
+                record = json.loads(status_path.read_text())
+        return record
 
     def _existing(self, root: Path, op: str) -> Json:
         status_path = root / "status.json"
         record = json.loads(status_path.read_text())
-        if record["state"] not in {"running", "unresolved"}:
+        if record["state"] not in {"claiming", "running", "unresolved"}:
             return record
-        spec = json.loads((root / "input.json").read_text())
-        watch = spec["placement"].get("watchdog")
+        spec_path = root / "input.json"
+        spec = json.loads(spec_path.read_text()) if spec_path.exists() else {}
+        watch = spec.get("placement", {}).get("watchdog")
         cancellation = None
         if watch and op == "cancel":
             cancellation = _watchdog(watch, "cancel")
@@ -241,10 +269,17 @@ class GpuExecutor:
             try:
                 fcntl.flock(supervisor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                if op == "cancel" and (not watch or (cancellation or {}).get("verdict") == "cancelled"):
+                if op == "cancel" and (
+                    record["state"] == "claiming" or not watch or (cancellation or {}).get("verdict") == "cancelled"
+                ):
                     (root / "cancel").touch(mode=0o600)
             else:
-                if watch:
+                coordination = root / "coordination.json"
+                if coordination.exists():
+                    self._fence_interrupted_attempt(coordination, record)
+                elif record["state"] == "claiming":
+                    return _state(root, record, "cancelled" if op == "cancel" else "absent")
+                elif watch:
                     receipt = cancellation or _watchdog(watch, "receipt")
                     record = _recover_host_receipt(root, spec, record, receipt)
                 if record["state"] in {"running", "unresolved"}:
@@ -254,17 +289,82 @@ class GpuExecutor:
                 _write(status_path, record)
         return record
 
+    @staticmethod
+    def _fence_interrupted_attempt(coordination: Path, record: Json) -> None:
+        pending = json.loads(coordination.read_text())
+        backend = CanhazgpuLeaseBackend(Path(pending["socket"]), [pending["device"]])
+        reason = "The KernelBot supervisor exited without a coordinated cleanup receipt"
+        try:
+            backend.fence(pending["device"], reason, owner=pending["fence_owner"])
+        except (ArbiterError, OSError):
+            record.update(state="unresolved", error=reason, cleanup_uncertain=True)
+        else:
+            # The arbiter still protects this card independently of the dead
+            # supervisor. Any candidate data from this attempt is unscorable.
+            record.update(state="contended", error=reason, cleanup_uncertain=True)
+            record.pop("results", None)
+
     def _claim(self, root: Path, identity: Json, request: Json) -> Json | None:
         queue_deadline = float(request["queue_deadline"])
         budget = float(request["execution_timeout_seconds"])
         if not math.isfinite(queue_deadline) or not math.isfinite(budget) or budget <= 0:
             raise ValueError("Invalid shared GPU queue deadline or execution budget")
         allowed = request["devices"].get(self.host, [])
-        with self.lease_backend.acquire(allowed, identity["attempt_id"], queue_deadline) as lease:
+        backend = self.lease_backend
+        if isinstance(backend, CanhazgpuLeaseBackend):
+            if not allowed or time.time() >= queue_deadline:
+                return None
+            return self._start_coordinated(root, identity, request, budget, queue_deadline, backend)
+        with backend.acquire(allowed, identity["attempt_id"], queue_deadline) as lease:
             if lease is None:
                 return None
             watchdog = self._register_watchdog(identity, request, lease, budget)
             return self._start(root, identity, request, lease, budget, watchdog)
+
+    def _start_coordinated(
+        self,
+        root: Path,
+        identity: Json,
+        request: Json,
+        budget: float,
+        queue_deadline: float,
+        backend: CanhazgpuLeaseBackend,
+    ) -> Json:
+        if len(request["devices"]) > 1:
+            queue_deadline = min(queue_deadline, time.time() + _MULTI_HOST_CLAIM_S)
+        _write(root / "claim-input.json", {
+            "identity": identity,
+            "allowed": request["devices"][self.host],
+            "devices": self.devices,
+            "queue_deadline": queue_deadline,
+            "budget": budget,
+            "plugin": self.plugin,
+            "passes": request["passes"],
+            "lock_dir": str(self.lock_dir),
+            "arbiter_socket": str(backend.socket_path),
+            "watchdog_socket": str(self.watchdog_socket) if self.watchdog_socket else None,
+            "profile": request.get("watchdog_profiles", {}).get(self.host),
+        })
+        record = _state(root, identity, "claiming")
+        try:
+            with (
+                (root / "worker.log").open("ab") as log,
+                (root / "supervisor.lock").open("a") as supervisor,
+            ):
+                fcntl.flock(supervisor, fcntl.LOCK_EX)
+                process = subprocess.Popen(
+                    [sys.executable, "-m", "libkernelbot.gpu_executor", str(root), "canhazgpu"],
+                    env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+                    pass_fds=(supervisor.fileno(),),
+                    start_new_session=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=log,
+                )
+        except OSError as exc:
+            return _state(root, identity, "failed", error=str(exc), finished_at=time.time())
+        threading.Thread(target=process.wait, daemon=True).start()
+        return record
 
     def _register_watchdog(
         self, identity: Json, request: Json, lease: HostGpuLease, budget: float
@@ -399,17 +499,24 @@ def _watchdog(
     )
 
 
+def _state(root: Path, identity: Json, state: str, **fields: object) -> Json:
+    record = {**identity, **fields, "state": state}
+    _write(root / "status.json", record)
+    return record
+
+
 def _recover_host_receipt(root: Path, spec: Json, record: Json, receipt: Json) -> Json:
     draft = root / "native-draft.json"
     if receipt.get("verdict") in {"success", "failure"} and draft.is_file():
         record = json.loads(draft.read_text())
-        marker = Path(spec["marker"])
-        if (
-            not record.get("cleanup_uncertain")
-            and marker.is_file()
-            and json.loads(marker.read_text())["attempt_id"] == record["attempt_id"]
-        ):
-            marker.unlink()
+        if spec.get("marker"):
+            marker = Path(spec["marker"])
+            if (
+                not record.get("cleanup_uncertain")
+                and marker.is_file()
+                and json.loads(marker.read_text())["attempt_id"] == record["attempt_id"]
+            ):
+                marker.unlink()
     _apply_host_verdict(record, receipt)
     return record
 
@@ -501,7 +608,7 @@ def _invalid_result(record: Json, error: Exception) -> None:
 def _publish_receipt(
     root: Path, spec: Json, record: Json, cleanup_known: bool, legacy: bool,
 ) -> None:
-    marker = Path(spec["marker"])
+    marker = Path(spec["marker"]) if spec.get("marker") else None
     with _locked(root / "protocol.lock"):
         if legacy and (root / "cancel").exists():
             record.pop("results", None)
@@ -511,6 +618,8 @@ def _publish_receipt(
         except (TypeError, ValueError) as exc:
             _invalid_result(record, exc)
             _write(root / "status.json", record)
+        if marker is None:
+            return
         if cleanup_known:
             marker.unlink()
         else:
@@ -519,15 +628,9 @@ def _publish_receipt(
             )
 
 
-def _supervise(root: Path, lease_fd: int) -> None:
-    # Keep this descriptor open until terminal receipt and cleanup are complete.
-    os.fstat(lease_fd)
-    spec = json.loads((root / "input.json").read_text())
+def _execute_passes(root: Path, spec: Json, record: Json) -> bool:
     placement = spec["placement"]
     watchdog = placement.get("watchdog")
-    if watchdog and sys.stdin.buffer.read(1) != b"1":
-        return
-    record = json.loads((root / "status.json").read_text())
     cleanup_known = True
 
     def interrupt(signum: int, frame: object) -> None:
@@ -554,20 +657,268 @@ def _supervise(root: Path, lease_fd: int) -> None:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         record["finished_at"] = time.time()
         record["gpu_seconds"] = record["finished_at"] - record["acquired_at"]
-        if watchdog:
+    return cleanup_known
+
+
+def _finish_watchdog(root: Path, watchdog: Json, record: Json, cleanup_known: bool) -> bool:
+    try:
+        _complete_watchdog(root, watchdog, record, cleanup_known)
+    except (OSError, ValueError, RuntimeError) as exc:
+        # No score can be published without an authoritative terminal decision.
+        record.pop("results", None)
+        record.update(state="unresolved", error=f"Lost host verdict: {exc}")
+        return False
+    return cleanup_known and not record.get("cleanup_uncertain", False)
+
+
+def _supervise(root: Path, lease_fd: int) -> None:
+    # Keep this descriptor open until terminal receipt and cleanup are complete.
+    os.fstat(lease_fd)
+    spec = json.loads((root / "input.json").read_text())
+    watchdog = spec["placement"].get("watchdog")
+    if watchdog and sys.stdin.buffer.read(1) != b"1":
+        return
+    record = json.loads((root / "status.json").read_text())
+    cleanup_known = _execute_passes(root, spec, record)
+    if watchdog:
+        cleanup_known = _finish_watchdog(root, watchdog, record, cleanup_known)
+    _publish_receipt(root, spec, record, cleanup_known, legacy=not watchdog)
+    os.close(lease_fd)
+
+
+def _coordinated_watchdog(claim: Json, lease: CanhazgpuLease) -> Json | None:
+    if claim["watchdog_socket"] is None:
+        return None
+    profile = claim["profile"]
+    if not isinstance(profile, dict) or profile.get("wall_time_s") != claim["budget"]:
+        raise ValueError("Watchdog policy differs from the admitted execution budget")
+    attempt = claim["identity"]["attempt_id"]
+    watchdog = {
+        "socket": claim["watchdog_socket"],
+        "job_id": "kernelbot-" + attempt,
+        "generation": attempt,
+    }
+    _watchdog(
+        watchdog,
+        "admit",
+        policy=profile["name"],
+        policy_revision=profile["revision"],
+        gpu_uuid=lease.device,
+        campaign=claim["passes"][0]["run_id"],
+    )
+    return watchdog
+
+
+def _arm_coordinated_watchdog(
+    claim: Json, watchdog: Json, lease: CanhazgpuLease, record: Json,
+) -> bool:
+    pid = os.getpid()
+    armed = _watchdog(
+        watchdog,
+        "start",
+        canhazgpu_grant=lease.grant,
+        target={"kind": "cgroup", "pid": pid, "start_ticks": process_start_ticks(pid)},
+        lease_boot_ns=lease.boot_ns,
+        idle_baseline=lease.idle_baseline,
+        lock_dir=claim["lock_dir"],
+        manual_completion=True,
+    )
+    if armed.get("release") is not True:
+        _apply_host_verdict(record, armed)
+        return False
+    return True
+
+
+@contextlib.contextmanager
+def _keep_coordinated_lease(
+    root: Path, backend: CanhazgpuLeaseBackend, lease: CanhazgpuLease,
+) -> Iterator[threading.Event]:
+    done, lost = threading.Event(), threading.Event()
+
+    def pulse() -> None:
+        last = time.monotonic()
+        next_interval = _HEARTBEAT_S
+        while not done.wait(next_interval):
             try:
-                _complete_watchdog(root, watchdog, record, cleanup_known)
-            except (OSError, ValueError, RuntimeError) as exc:
-                # No score can be published without an authoritative terminal decision.
-                record.pop("results", None)
-                record.update(state="unresolved", error=f"Lost host verdict: {exc}")
-                cleanup_known = False
-        _publish_receipt(root, spec, record, cleanup_known, legacy=not watchdog)
-        os.close(lease_fd)
+                valid = backend.heartbeat(lease)
+            except OSError:
+                if time.monotonic() - last < _HEARTBEAT_GRACE_S:
+                    next_interval = 0.25
+                    continue
+                valid = False
+            except ArbiterError:
+                valid = False
+            if not valid:
+                lost.set()
+                (root / "cancel").touch(mode=0o600)
+                return
+            last, next_interval = time.monotonic(), _HEARTBEAT_S
+
+    thread = threading.Thread(target=pulse, daemon=True)
+    thread.start()
+    try:
+        yield lost
+    finally:
+        done.set()
+        thread.join()
+
+
+def _settle_coordinated_lease(
+    root: Path,
+    backend: CanhazgpuLeaseBackend,
+    lease: CanhazgpuLease,
+    spec: Json,
+    record: Json,
+    cleanup_known: bool,
+    fence_owner: str,
+    fenced: bool,
+) -> None:
+    reason = record.get("error") or "KernelBot cleanup could not be verified"
+    degraded = record["state"] == "contended"
+    if not cleanup_known:
+        record["cleanup_uncertain"] = True
+        record.pop("results", None)
+    try:
+        if not cleanup_known and not fenced:
+            backend.fence(lease.device, reason, owner=fence_owner)
+        elif cleanup_known and degraded:
+            backend.report_contention(lease.device, reason)
+        if not backend.release(lease, degraded=degraded or not cleanup_known):
+            raise ArbiterError("The arbiter no longer recognizes the active grant")
+    except (ArbiterError, OSError) as exc:
+        record.pop("results", None)
+        record.update(state="unresolved", cleanup_uncertain=True, error=f"Unverified arbiter cleanup: {exc}")
+        _publish_receipt(root, spec, record, cleanup_known=False, legacy=False)
+        # Retain the owning process while the service is unavailable. Once it
+        # responds, the fence, not process liveness, protects the physical GPU.
+        while True:
+            try:
+                backend.fence(lease.device, reason, owner=fence_owner)
+                backend.release(lease, degraded=True)
+            except (ArbiterError, OSError):
+                time.sleep(_HEARTBEAT_S)
+            else:
+                break
+        record["state"] = "contended"
+    if record["state"] == "unresolved":
+        record["state"] = "contended"
+    _publish_receipt(
+        root, spec, record, cleanup_known, legacy=not spec["placement"].get("watchdog") and cleanup_known,
+    )
+    (root / "coordination.json").unlink(missing_ok=True)
+
+
+def _run_leased_attempt(
+    root: Path,
+    claim: Json,
+    backend: CanhazgpuLeaseBackend,
+    lease: CanhazgpuLease,
+    spec: Json,
+    record: Json,
+    lost: threading.Event,
+) -> tuple[bool, bool]:
+    started = False
+    try:
+        watchdog = _coordinated_watchdog(claim, lease)
+        if watchdog:
+            spec["placement"]["watchdog"] = watchdog
+            spec["placement"]["deadline_boot_ns"] = lease.boot_ns + round(claim["budget"] * 1_000_000_000)
+        _write(root / "input.json", spec)
+        if (root / "cancel").exists() or lost.is_set():
+            raise InterruptedError("Attempt was cancelled before execution")
+        if not backend.heartbeat(lease):
+            raise ArbiterError("The arbiter grant was lost before execution")
+        if watchdog and not _arm_coordinated_watchdog(claim, watchdog, lease, record):
+            raise RuntimeError("Watchdog deadline elapsed before release")
+        with _locked(root / "protocol.lock"):
+            _write(root / "status.json", record)
+        started = True
+        cleanup_known = _execute_passes(root, spec, record)
+    except (OSError, ValueError, RuntimeError) as exc:
+        if record["state"] == "running":
+            record["state"] = "cancelled" if isinstance(exc, InterruptedError) else "failed"
+        record.update(error=str(exc), finished_at=time.time())
+        cleanup_known = not started
+    return started, cleanup_known
+
+
+def _start_coordinated_passes(root: Path, claim: Json, backend: CanhazgpuLeaseBackend, lease: CanhazgpuLease) -> None:
+    fence_owner = "watchdog" if claim["watchdog_socket"] else "kernelbot"
+    _write(root / "coordination.json", {
+        "socket": str(backend.socket_path),
+        "device": lease.device,
+        "fence_owner": fence_owner,
+    })
+    budget = claim["budget"]
+    record = {
+        **claim["identity"],
+        "gpu_uuid": lease.device,
+        "gpu_index": lease.index,
+        "acquired_at": lease.acquired_at,
+        "deadline": lease.acquired_at + budget,
+        "state": "running",
+    }
+    placement = {key: value for key, value in record.items() if key != "state"}
+    placement["cancel_path"] = str(root / "cancel")
+    spec = {"placement": placement, "passes": claim["passes"], "plugin": claim["plugin"]}
+    with _keep_coordinated_lease(root, backend, lease) as lost:
+        started, cleanup_known = _run_leased_attempt(root, claim, backend, lease, spec, record, lost)
+    if lost.is_set():
+        cleanup_known = False
+        record.update(state="contended", error="The arbiter grant could not be kept alive")
+    fenced = False
+    if started and placement.get("watchdog"):
+        if not cleanup_known:
+            record.pop("results", None)
+            # Establish the hold while our lease is active and before Watchdog
+            # starts reconciliation, which may subsequently clear its fence.
+            try:
+                backend.fence(
+                    lease.device, record.get("error", "Unverified KernelBot cleanup"), owner=fence_owner
+                )
+            except (ArbiterError, OSError):
+                pass
+            else:
+                fenced = True
+        cleanup_known = _finish_watchdog(root, placement["watchdog"], record, cleanup_known)
+    if not started and cleanup_known:
+        try:
+            backend.abort(lease.grant)
+        except (ArbiterError, OSError):
+            cleanup_known = False
+        else:
+            _publish_receipt(root, spec, record, cleanup_known, legacy=False)
+            (root / "coordination.json").unlink(missing_ok=True)
+            return
+    _settle_coordinated_lease(root, backend, lease, spec, record, cleanup_known, fence_owner, fenced)
+
+
+def _supervise_coordinated(root: Path) -> None:
+    claim = json.loads((root / "claim-input.json").read_text())
+    cancelled = (root / "cancel").exists
+    backend = CanhazgpuLeaseBackend(Path(claim["arbiter_socket"]), claim["devices"], cancelled=cancelled)
+    try:
+        with backend.acquire(claim["allowed"], claim["identity"]["attempt_id"], claim["queue_deadline"]) as lease:
+            if lease is not None:
+                _start_coordinated_passes(root, claim, backend, lease)
+                return
+    except (ArbiterError, OSError, ValueError) as exc:
+        if (root / "coordination.json").exists():
+            # Reconciliation will fence and invalidate the unclosed attempt.
+            raise
+        with _locked(root / "protocol.lock"):
+            _state(root, claim["identity"], "busy", error=str(exc))
+    else:
+        with _locked(root / "protocol.lock"):
+            _state(root, claim["identity"], "cancelled" if cancelled() else "busy")
 
 
 if __name__ == "__main__":
     # Import through the package name so plugin exception and result types agree.
     from libkernelbot.gpu_executor import _supervise as supervise
+    from libkernelbot.gpu_executor import _supervise_coordinated as supervise_coordinated
 
-    supervise(Path(sys.argv[1]), int(sys.argv[2]))
+    if sys.argv[2] == "canhazgpu":
+        supervise_coordinated(Path(sys.argv[1]))
+    else:
+        supervise(Path(sys.argv[1]), int(sys.argv[2]))
