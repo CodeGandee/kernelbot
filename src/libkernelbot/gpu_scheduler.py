@@ -317,7 +317,11 @@ class DurableGpuScheduler:
                     row["submission_id"],
                     self.backend.score_providers.get(task.score_provider),
                 )
-                if status == "succeeded" and "leaderboard" in result.runs
+                if (
+                    status == "succeeded"
+                    and "leaderboard" in result.runs
+                    and reply.get("publish_score") is not False
+                )
                 else None
                 for result in results
             ]

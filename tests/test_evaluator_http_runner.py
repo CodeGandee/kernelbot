@@ -17,7 +17,6 @@ from unittest.mock import Mock
 
 import pytest
 import yaml
-
 from libkernelbot.consts import Language, SubmissionMode, register_gpu
 from libkernelbot.evaluator_http import (
     EXECUTION_BACKEND_EVALUATOR_HTTP,
@@ -28,6 +27,7 @@ from libkernelbot.evaluator_http import (
     EvaluatorUnavailableError,
     classify_evaluation_outcome,
     evaluator_http_config_from_env,
+    receipt_to_full_results,
     register_evaluator_http_runner,
     sol_score_provider,
 )
@@ -573,6 +573,20 @@ def test_classify_evaluation_outcome_matrix():
     assert passed.publish_score is True
     assert passed.score == pytest.approx(1.75)
 
+    unscored = classify_evaluation_outcome(
+        "completed",
+        make_receipt(
+            score=None,
+            mean_sol_score=None,
+            measurement_error="Native SOL timing unavailable",
+        ),
+        expected_scoring_contract_sha256=CONTRACT_SHA,
+    )
+    assert unscored.state == "completed"
+    assert not unscored.publish_score
+    assert unscored.score is None
+    assert unscored.receipt["passed"] is True
+
     contention = classify_evaluation_outcome(
         "failed",
         make_receipt(
@@ -594,7 +608,7 @@ def test_classify_evaluation_outcome_matrix():
     infra_retry = classify_evaluation_outcome(
         "failed",
         make_receipt(
-            passed=False,
+            passed=None,
             score=None,
             mean_sol_score=None,
             failure_kind="infrastructure",
@@ -605,6 +619,7 @@ def test_classify_evaluation_outcome_matrix():
     assert infra_retry.state == "contended"
     assert infra_retry.retryable is True
     assert infra_retry.publish_score is False
+    assert infra_retry.receipt["passed"] is None
 
     infra_term = classify_evaluation_outcome(
         "failed",
@@ -684,6 +699,69 @@ def test_classify_evaluation_outcome_matrix():
     assert mismatch.state == "failed"
     assert mismatch.publish_score is False
     assert mismatch.score is None
+
+
+def test_receipt_projection_separates_kernel_verdict_from_score_and_hosted_report():
+    receipt = make_receipt(
+        score=None,
+        mean_sol_score=None,
+        measurement_error="Native SOL timing unavailable",
+        hosted_compatibility={
+            "hosted_risk_detected": True,
+            "findings": [{"evidence": {"workload_uuid": "private-workload"}}],
+        },
+    )
+    for result in receipt_to_full_results(receipt, SubmissionMode.LEADERBOARD):
+        run = result.runs["leaderboard"].run
+        assert run.success and run.passed
+        campaign = run.result["campaign"]
+        assert campaign["passed"] is True
+        assert campaign["score"] is None
+        assert campaign["publish_score"] is False
+        assert "hosted_compatibility" not in campaign
+
+    receipt.update(score=1.4, mean_sol_score=1.4, measurement_error=None)
+    for result in receipt_to_full_results(receipt, SubmissionMode.LEADERBOARD):
+        campaign = result.runs["leaderboard"].run.result["campaign"]
+        assert campaign["passed"] is True
+        assert campaign["publish_score"] is True
+        assert campaign["score"] == 1.4
+        assert "hosted_compatibility" not in campaign
+
+
+@pytest.mark.asyncio
+async def test_runner_forwards_explicit_hosted_report_request(
+    fake_service: FakeEvaluatorService, tmp_path: Path
+):
+    gpu_name = "EvalHttpHostedTimingB200"
+    register_gpu(gpu_name, value=gpu_name, runner="EvaluatorHttp", arch="100")
+    config = EvaluatorHttpConfig(
+        socket_path=fake_service.socket_path,
+        gpu_name=gpu_name,
+        candidate_staging_dir=tmp_path / "candidates",
+    )
+    runner = EvaluatorHttpRunner(config)
+    plain = runner.prepare(make_submission_request(gpu_name), SubmissionMode.LEADERBOARD, 62)
+    assert plain is not None
+    assert plain["check_hosted_compatibility"] is False
+    assert await runner.claim(config.host_alias, "att-plain", plain)
+    assert "check_hosted_compatibility" not in fake_service.requests[-1][2]
+
+    preview = runner.client.preview(
+        preset=config.preset, check_hosted_compatibility=True
+    )
+    assert fake_service.requests[-1][2]["check_hosted_compatibility"] is True
+    assert preview["scoring_contract_sha256"] == CONTRACT_SHA
+    requested = runner.prepare(
+        make_submission_request(gpu_name, context={"check_hosted_compatibility": True}),
+        SubmissionMode.LEADERBOARD,
+        63,
+    )
+    assert requested is not None
+    reply = await runner.claim(config.host_alias, "att-requested", requested)
+    job = fake_service.jobs_by_id[reply["evaluator_job_id"]]
+    assert job["request"]["check_hosted_compatibility"] is True
+    assert job["request"]["expected_scoring_contract_sha256"] == CONTRACT_SHA
 
 
 @pytest.mark.asyncio
@@ -1061,6 +1139,30 @@ def test_scheduler_non_docker_record_maps_outcomes(
     assert fake_db.published[-1][1] == "failed"
     assert fake_db.created_runs == []
 
+    unscored_reply = runner._build_scheduler_reply(
+        host=config.host_alias,
+        attempt_id="att-1",
+        job_id="10:att-1",
+        evaluator_job_id="eval-102",
+        mode=SubmissionMode.LEADERBOARD.value,
+        response={
+            "status": "completed",
+            "receipt": make_receipt(
+                passed=True,
+                score=None,
+                mean_sol_score=None,
+                measurement_error="Native SOL timing unavailable",
+            ),
+        },
+        expected_scoring_contract_sha256=CONTRACT_SHA,
+    )
+    assert not unscored_reply["publish_score"]
+    scheduler._record(work, unscored_reply)
+    assert fake_db.published[-1][1] == "succeeded"
+    assert fake_db.created_runs
+    assert all(score is None for _, _, score in fake_db.created_runs)
+    fake_db.created_runs.clear()
+
     passed_reply = runner._build_scheduler_reply(
         host=config.host_alias,
         attempt_id="att-1",
@@ -1070,7 +1172,11 @@ def test_scheduler_non_docker_record_maps_outcomes(
         response={
             "status": "completed",
             "receipt": make_receipt(
-                passed=True, cleanup_uncertain=False, mean_sol_score=1.65, score=1.65
+                passed=True,
+                cleanup_uncertain=False,
+                mean_sol_score=1.65,
+                score=1.65,
+                hosted_compatibility={"hosted_risk_detected": True},
             ),
         },
         expected_scoring_contract_sha256=CONTRACT_SHA,
@@ -1258,11 +1364,11 @@ def test_campaign_api_settle_preserves_attempt_receipt_failure_kind_without_runs
         {"job_status": "failed", "job_error": "Clock restore uncertain", "runs": []},
         attempt_receipt=uncertain_attempt,
     )
-    assert payload2["passed"] is False
+    assert payload2["passed"] is True
     assert payload2["failure_kind"] == "infrastructure"
     assert payload2["retryable"] is False
     assert "score" not in payload2
-    assert payload2["evaluation"]["passed"] is False
+    assert payload2["evaluation"]["passed"] is True
     assert payload2["evaluation"]["score"] is None
     assert payload2["evaluation"]["mean_sol_score"] is None
 
@@ -1288,3 +1394,45 @@ def test_campaign_api_settle_preserves_attempt_receipt_failure_kind_without_runs
     assert payload3["failure_kind"] == "timeout"
     assert payload3["retryable"] is False
     assert "score" not in payload3
+
+    # 4. Incomplete evidence remains unset, including without stored runs.
+    incomplete = {
+        "evaluation_receipt": make_receipt(
+            passed=None, failure_kind="infrastructure", public_error="Evaluation interrupted"
+        ),
+    }
+    payload4, _ = module._settle_operation_payload(
+        operation, {"job_status": "failed", "runs": []}, attempt_receipt=incomplete
+    )
+    assert payload4["passed"] is None
+    assert payload4["evaluation"]["passed"] is None
+    assert payload4["failure_kind"] == "infrastructure"
+
+    # 5. A completed kernel with no measurement has no score or failure warning.
+    receipt = make_receipt(
+        passed=True,
+        score=None,
+        mean_sol_score=None,
+        measurement_error="Native SOL timing unavailable",
+        hosted_compatibility={"hosted_risk_detected": True},
+    )
+    run = {"secret": False, "passed": True, "score": None, "result": {"campaign": receipt}}
+    payload5, _ = module._settle_operation_payload(
+        operation,
+        {"job_status": "succeeded", "runs": [run]},
+        attempt_receipt={"evaluation_receipt": receipt},
+    )
+    assert payload5["passed"] is True
+    assert "score" not in payload5 and "failure_kind" not in payload5
+    assert payload5["evaluation"]["measurement_error"] == "Native SOL timing unavailable"
+    assert "hosted_compatibility" not in payload5["evaluation"]
+    assert "hosted_compatibility" not in payload5
+
+    payload6, _ = module._settle_operation_payload(
+        operation,
+        {"job_status": "succeeded", "runs": [run]},
+        attempt_receipt={"evaluation_receipt": receipt},
+        check_hosted_compatibility=True,
+    )
+    assert payload6["passed"] is True
+    assert payload6["hosted_compatibility"] == {"hosted_risk_detected": True}

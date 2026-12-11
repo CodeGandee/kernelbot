@@ -43,6 +43,7 @@ VALID_FAILURE_KINDS: frozenset[str] = frozenset(
 )
 ACTIVE_EVALUATION_STATUSES: frozenset[str] = frozenset({"queued", "running"})
 TERMINAL_EVALUATION_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
+_RANKED_EVALUATOR_MODES = ("official-strict", "official-like")
 
 Json = dict[str, Any]
 OutcomeState = Literal[
@@ -382,6 +383,7 @@ class EvaluatorHttpClient:
         preset: str,
         overrides: Sequence[str] = (),
         config_dirs: Sequence[str] = (),
+        check_hosted_compatibility: bool = False,
     ) -> Json:
         """Resolve an evaluator configuration and scoring contract via ``POST /v1/preview``.
 
@@ -393,6 +395,8 @@ class EvaluatorHttpClient:
             Hydra config overrides.
         config_dirs : sequence of str, optional
             Additional config search directories.
+        check_hosted_compatibility : bool, optional
+            Include the requested hosted compatibility policy.
 
         Returns
         -------
@@ -406,6 +410,8 @@ class EvaluatorHttpClient:
             "overrides": [str(item) for item in overrides],
             "config_dirs": [str(item) for item in config_dirs],
         }
+        if check_hosted_compatibility:
+            payload["check_hosted_compatibility"] = True
         _, data = self._request("POST", "/v1/preview", payload, expected_statuses=(200,))
         digest = data.get("scoring_contract_sha256")
         if not isinstance(digest, str) or not digest.strip():
@@ -432,6 +438,7 @@ class EvaluatorHttpClient:
         eligible_uuids: Sequence[str] | None = None,
         job_dir: str | None = None,
         profile_workload: str | None = None,
+        check_hosted_compatibility: bool = False,
         wait: bool = False,
         timeout: float | None = None,
     ) -> Json:
@@ -463,6 +470,8 @@ class EvaluatorHttpClient:
             Optional operator job artifacts directory.
         profile_workload : str or None, optional
             Optional target workload identifier for ``profile`` runs.
+        check_hosted_compatibility : bool, optional
+            Request the separate hosted compatibility report.
         wait : bool, default=False
             Whether to block for synchronous completion (HTTP 200) instead of
             asynchronous acceptance (HTTP 202).
@@ -508,6 +517,8 @@ class EvaluatorHttpClient:
         }
         if profile_workload is not None:
             payload["profile_workload"] = profile_workload
+        if check_hosted_compatibility:
+            payload["check_hosted_compatibility"] = True
         effective_timeout = timeout
         if effective_timeout is None and wait and wall_timeout_s is not None:
             effective_timeout = max(self.timeout, float(wall_timeout_s) + 30.0)
@@ -603,8 +614,7 @@ class EvaluationOutcome:
     retryable : bool
         Whether the scheduler may re-queue a fresh attempt.
     publish_score : bool
-        Whether a numeric score may be published (only when ``passed`` is true
-        and ``cleanup_uncertain`` is false).
+        Whether a completed, correct and clean ranked evaluation supplied a finite score.
     score : float or None
         Finite published score when ``publish_score`` is true, otherwise ``None``.
     failure_kind : str or None
@@ -772,13 +782,16 @@ def _classify_terminal_receipt(
                 error="Evaluator receipt returned a non-finite score",
                 receipt=receipt_copy,
             )
+        publish_score = (
+            score is not None and receipt_copy.get("mode") in _RANKED_EVALUATOR_MODES
+        )
         return EvaluationOutcome(
             state="completed",
             terminal=True,
             attempt_finished=True,
             retryable=False,
-            publish_score=True,
-            score=score,
+            publish_score=publish_score,
+            score=score if publish_score else None,
             failure_kind=None,
             cleanup_uncertain=False,
             error=None,
@@ -888,6 +901,8 @@ def _sanitized_campaign_payload(
     for key, value in receipt.items():
         if strip_internal and key == "internal_error":
             continue
+        if key in {"hosted_compatibility", "hosted_timing", "hosted_timing_bindings"}:
+            continue
         if key == "clock_evidence":
             payload[key] = _strip_sensitive_fields(value)
         else:
@@ -895,7 +910,6 @@ def _sanitized_campaign_payload(
     if not allow_score:
         payload["score"] = None
         payload["mean_sol_score"] = None
-        payload["passed"] = False
     return payload
 
 
@@ -947,9 +961,12 @@ def _single_full_result(
     started: dt.datetime,
     ended: dt.datetime,
     allow_score: bool,
+    completed: bool = True,
 ) -> FullResult:
-    passed = allow_score and receipt.get("passed") is True and not receipt.get("cleanup_uncertain")
-    campaign = _sanitized_campaign_payload(receipt, allow_score=passed)
+    passed = receipt.get("passed") is True
+    success = completed and passed and not receipt.get("cleanup_uncertain")
+    campaign = _sanitized_campaign_payload(receipt, allow_score=allow_score and success)
+    campaign["publish_score"] = allow_score and success
     measurements = receipt.get("workload_us") or {}
     if isinstance(measurements, Mapping):
         items = list(measurements.items())
@@ -974,7 +991,7 @@ def _single_full_result(
         )
 
     profile: ProfileResult | None = None
-    if mode == SubmissionMode.PROFILE and passed:
+    if mode == SubmissionMode.PROFILE and success:
         profile = _build_profile_result(receipt, result_map)
 
     duration = float(receipt.get("elapsed_seconds") or max(0.0, (ended - started).total_seconds()))
@@ -982,12 +999,12 @@ def _single_full_result(
         duration = 0.0
 
     run = RunResult(
-        success=passed,
+        success=success,
         passed=passed,
         command="evaluator-service HTTP/UDS",
         stdout="",
         stderr=str(receipt.get("public_error") or ""),
-        exit_code=0 if passed else int(receipt.get("returncode") or 1),
+        exit_code=0 if success else int(receipt.get("returncode") or 1),
         duration=duration,
         result=result_map,
     )
@@ -1047,7 +1064,13 @@ def receipt_to_full_results(
     else:
         start_ts = end_ts
 
-    allow_score = receipt.get("passed") is True and not receipt.get("cleanup_uncertain")
+    score_ok, score = _extract_finite_score(receipt)
+    allow_score = (
+        mode in {SubmissionMode.LEADERBOARD, SubmissionMode.PRIVATE}
+        and receipt.get("mode") in _RANKED_EVALUATOR_MODES
+        and score_ok
+        and score is not None
+    )
 
     if mode != SubmissionMode.LEADERBOARD:
         return [
@@ -1549,6 +1572,7 @@ class EvaluatorHttpRunner(Launcher):
             "profile_workload": (
                 str(profile_workload) if profile_workload is not None else None
             ),
+            "check_hosted_compatibility": context.get("check_hosted_compatibility") is True,
             "agent_id": str(context.get("agent_id") or req.user_id),
             "case_id": str(context.get("case_id") or req.leaderboard),
             "max_outstanding_per_agent": context.get(
@@ -1679,6 +1703,7 @@ class EvaluatorHttpRunner(Launcher):
                 eligible_uuids=request.get("eligible_uuids"),
                 job_dir=request.get("job_dir"),
                 profile_workload=profile_workload,
+                check_hosted_compatibility=request.get("check_hosted_compatibility") is True,
                 wait=False,
             )
         except EvaluatorContractMismatchError as exc:
@@ -2102,6 +2127,7 @@ class EvaluatorHttpRunner(Launcher):
             "profile_workload": (
                 str(profile_workload) if profile_workload is not None else None
             ),
+            "check_hosted_compatibility": context.get("check_hosted_compatibility") is True,
         }
 
         reply = await self.claim(self.config.host_alias, attempt_id, request)
@@ -2137,6 +2163,7 @@ class EvaluatorHttpRunner(Launcher):
                 started=dt.datetime.now(dt.timezone.utc),
                 ended=dt.datetime.now(dt.timezone.utc),
                 allow_score=False,
+                completed=False,
             )
         return FullResult(
             success=False,

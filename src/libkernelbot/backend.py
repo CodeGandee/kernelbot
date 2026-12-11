@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import datetime
+from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Optional
 
@@ -222,13 +223,17 @@ class KernelBackend:
 
         if result.success:
             score = None
+            ranked = result.runs.get("leaderboard")
             if (
-                "leaderboard" in result.runs
-                and result.runs["leaderboard"].run.success
-                and result.runs["leaderboard"].run.passed
+                ranked is not None
+                and ranked.run is not None
+                and ranked.run.success
+                and ranked.run.passed
             ):
-                provider = getattr(self, "score_providers", {}).get(task.score_provider)
-                score = compute_score(result, task, submission_id, score_provider=provider)
+                campaign = ranked.run.result.get("campaign")
+                if not isinstance(campaign, Mapping) or campaign.get("publish_score") is not False:
+                    provider = getattr(self, "score_providers", {}).get(task.score_provider)
+                    score = compute_score(result, task, submission_id, score_provider=provider)
 
             # verifyruns uses a fake submission id of -1
             if submission_id != -1:
