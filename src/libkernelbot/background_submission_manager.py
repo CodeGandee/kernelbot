@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from libkernelbot.backend import KernelBackend
 from libkernelbot.consts import SubmissionMode
-from libkernelbot.gpu_scheduler import DurableGpuScheduler, ScheduledLauncher
+from libkernelbot.gpu_scheduler import DurableGpuScheduler, PrivateSchedule, ScheduledLauncher
 from libkernelbot.kernelguard import KernelGuardRejected
 from libkernelbot.report import MultiProgressReporter, RunProgressReporter, RunResultReport
 from libkernelbot.run_eval import FullResult
@@ -149,10 +149,18 @@ class BackgroundSubmissionManager:
         *,
         scheduler: ScheduledLauncher | None = None,
         scheduler_scope: str = "default",
+        private_schedule: PrivateSchedule | None = None,
     ):
         self.backend = backend
         launcher = scheduler or vars(backend).get("shared_gpu_launcher")
-        self.gpu_scheduler = DurableGpuScheduler(backend, launcher, scheduler_scope) if launcher else None
+        if private_schedule is not None and scheduler is None:
+            raise ValueError("A registered private schedule requires an explicit launcher")
+        self.gpu_scheduler = (
+            DurableGpuScheduler(
+                backend, launcher, scheduler_scope, private_schedule=private_schedule
+            )
+            if launcher else None
+        )
         self.queue: asyncio.Queue[JobItem] = asyncio.Queue()
         self._workers: list[asyncio.Task] = []  # workers currently running
         self._live_tasks: set[

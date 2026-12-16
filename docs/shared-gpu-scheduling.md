@@ -25,3 +25,22 @@ The queue deadline is an absolute Unix timestamp. Accepted jobs continue to drai
 The authenticated owner endpoint `GET /user/submissions/{id}` returns the placement under `job.scheduling`. Administrators can inspect `GET /admin/submissions/{id}` and request cancellation using `POST /admin/submissions/{id}/cancel`. Waiting jobs can cancel immediately. For a dispatched job, the manager keeps checking its executor until execution has stopped.
 
 A dashboard can read `leaderboard.gpu_submission_placement`, joined on `submission_id`, using its existing board access controls. The view contains state, policy, attempt ID, assigned host, physical UUID, local index, wait and GPU seconds, and public clock evidence. Historical submissions have no placement row. Only the trusted scheduler and operator should read `leaderboard.gpu_job` and `leaderboard.gpu_attempt`; their frozen inputs and full receipts can include private validation data.
+
+## Registered private fleets
+
+Apply the private scheduling migration to a fresh run database before registration. The trusted service verifies the database, registration, evaluator and roster. It supplies an admission hook and explicit launcher to `BackgroundSubmissionManager`, sets `scheduler_scope` to the run ID and passes `private_schedule=PrivateSchedule(...)` from `libkernelbot.gpu_scheduler`. The registration ID, schedule revision, judge width, participant count, personal pending allowance, execution timeout and optional maximum submissions are bound together at registration. Reopening the same scope with different settings fails. Ordinary schedulers still use the native daily allowance. Client metadata, routes and service locations cannot select private accounting.
+
+Use `manager.gpu_scheduler.open_competition(cutoff_utc)` once at release, including when no workers submit. A repeated call must supply the identical UTC epoch timestamp. The launcher freezes the verified request and the maximum competition queue deadline at cutoff plus `private_schedule.worst_case` seconds. A setup request uses its bounded test deadline instead. Keep the original request immutable. Each dispatched attempt carries an additional `_grant_authority` entry on its transient request copy. The same authority accompanies recovery, polling and cancellation. The trusted evaluator and physical grant authority must independently verify the registration, revision, operation membership and deadlines.
+
+### Admission
+
+- An exact replay returns the original submission identity even after cutoff. Candidate, purpose, participant, revision and commit mismatches fail.
+- The native transaction records acceptance and skips the Pacific daily counter in every private mode. Only an accepted `submit` consumes the run budget. Failures, cancellations and expiry retain the charge. Keep the full native ledger until retirement.
+- `capacity(agent_id)` returns the participant's pending operation IDs, count, remaining allowance and remaining submission budget. A null `admissions_left` means unlimited. Native terminal settlement frees the personal place. Queued, claiming, running and uncertain operations all occupy it.
+- Definitive private refusals include `personal_limit`, `competition_budget`, `closed` and `invalid`. Recover uncertain replies by the original operation ID before attempting any replacement.
+
+### Dispatch and cutoff
+
+The scheduler reserves at most the registered judge width of physical attempts under a database row lock. It releases the transaction before network I/O. Polling and cancellation continue at saturation. A lost reply, unreachable evaluator or unverified cleanup retains the original claim. Return `deferred` only after proving that a bounded physical wait ended without acquisition. The scheduler renews the wait under a new permit without charging a contention retry or losing FIFO order.
+
+At or after the original cutoff C, `freeze_drain()` returns a durable decision. The dispatcher also freezes it automatically. N counts competition submissions and profiles accepted before C that were still unfinished at C. An empty queue finishes at C. Otherwise, with G registered judge GPUs and execution timeout T in seconds, each physical grant must precede B = C + ceil(N / G) × T. Each grant ends by acquisition plus T and no later than B + T. Before C, every physical handoff ends by C. A single handoff can wait at most 86,400 seconds. Neither a phase change nor a late recovery restarts an execution clock. Report cleanup uncertainty separately until the host confirms settlement.

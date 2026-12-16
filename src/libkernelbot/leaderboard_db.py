@@ -13,6 +13,7 @@ from libkernelbot.db_types import (
     RunItem,
     SubmissionItem,
 )
+from libkernelbot.private_schedule import _Window
 from libkernelbot.run_eval import CompileResult, RunResult, SystemInfo
 from libkernelbot.task import LeaderboardDefinition, LeaderboardTask
 from libkernelbot.utils import (
@@ -320,6 +321,34 @@ class LeaderboardDB:
             logger.exception("Could not change display name for user %s", user_id)
             raise KernelBotError("Could not change display name. Please try again.", code=500) from e
 
+    def _reserve_daily_submission(self, user_id: int) -> None:
+        # Reserve allowance in the same transaction as the submission. The
+        # row lock makes this atomic, and deleting submissions cannot refund it.
+        self.cursor.execute(
+            """
+            UPDATE leaderboard.user_info
+            SET daily_submission_count = CASE
+                    WHEN submission_count_date = quota.today THEN daily_submission_count + 1
+                    ELSE 1
+                END,
+                submission_count_date = quota.today
+            FROM (
+                SELECT (statement_timestamp() AT TIME ZONE 'America/Los_Angeles')::date AS today
+            ) quota
+            WHERE id = %s
+                AND (submission_count_date IS DISTINCT FROM quota.today
+                     OR daily_submission_count < %s)
+            RETURNING daily_submission_count
+            """,
+            (str(user_id), DAILY_SUBMISSION_LIMIT),
+        )
+        if self.cursor.fetchone() is None:
+            raise KernelBotError(
+                f"Daily submission limit exceeded: {DAILY_SUBMISSION_LIMIT} submissions per user "
+                "across all leaderboards and modes. Resets at midnight Pacific time.",
+                code=429,
+            )
+
     def create_submission(
         self,
         leaderboard: str,
@@ -331,6 +360,7 @@ class LeaderboardDB:
         mode_category: str = None,
         *,
         commit: bool = True,
+        _private_window: _Window | None = None,
     ) -> Optional[int]:
         try:
             if time.tzinfo is None:
@@ -344,31 +374,11 @@ class LeaderboardDB:
                 """,
                 (str(user_id), user_name),
             )
-            # Reserve allowance in the same transaction as the submission. The
-            # row lock makes this atomic, and deleting submissions cannot refund it.
-            self.cursor.execute(
-                """
-                UPDATE leaderboard.user_info
-                SET daily_submission_count = CASE
-                        WHEN submission_count_date = quota.today THEN daily_submission_count + 1
-                        ELSE 1
-                    END,
-                    submission_count_date = quota.today
-                FROM (
-                    SELECT (statement_timestamp() AT TIME ZONE 'America/Los_Angeles')::date AS today
-                ) quota
-                WHERE id = %s
-                    AND (submission_count_date IS DISTINCT FROM quota.today OR daily_submission_count < %s)
-                RETURNING daily_submission_count
-                """,
-                (str(user_id), DAILY_SUBMISSION_LIMIT),
-            )
-            if self.cursor.fetchone() is None:
-                raise KernelBotError(
-                    f"Daily submission limit exceeded: {DAILY_SUBMISSION_LIMIT} submissions per user "
-                    "across all leaderboards and modes. Resets at midnight Pacific time.",
-                    code=429,
-                )
+            # Only the scheduler can supply its transaction's locked private registration.
+            if _private_window is not None and (commit or not isinstance(_private_window, _Window)):
+                raise ValueError("A private exemption requires a registered scheduler transaction")
+            if _private_window is None:
+                self._reserve_daily_submission(user_id)
 
             # check if we already have the code
             self.cursor.execute(

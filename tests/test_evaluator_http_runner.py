@@ -1028,6 +1028,13 @@ async def test_runner_unreachable_grace_window_before_retryable_failure(tmp_path
     assert third["state"] == "contended"
     assert third["retryable"] is True
     assert third["publish_score"] is False
+    private = {**frozen, "_grant_authority": {"phase": "drain"}}
+    await runner.status_attempt(config.host_alias, "att-91", private, meta)
+    now[0] += 3600
+    uncertain = await runner.status_attempt(config.host_alias, "att-91", private, meta)
+    assert uncertain["state"] == "reconciling"
+    cancellation = await runner.cancel_attempt(config.host_alias, "att-92", private, None)
+    assert cancellation["state"] == "reconciling"
 
 
 def test_runner_preview_contract_pin_mismatch_fails_fast(fake_service: FakeEvaluatorService):

@@ -1652,9 +1652,11 @@ class EvaluatorHttpRunner(Launcher):
         if verdict is not None:
             reply["host_receipt"] = {"verdict": verdict}
         self._attach_receipt_telemetry(reply, outcome.receipt)
-        if outcome.state == "running":
+        if response.get("acquired_at") is not None:
+            reply["acquired_at"] = response["acquired_at"]
+        elif outcome.state == "running":
             reply["acquired_at"] = time.time()
-        elif outcome.attempt_finished:
+        if outcome.attempt_finished:
             reply["finished_at"] = time.time()
         return reply
 
@@ -1674,6 +1676,7 @@ class EvaluatorHttpRunner(Launcher):
                 ),
                 mode=str(existing.get("mode") or fallback_mode),
                 expected_digest=existing.get("expected_scoring_contract_sha256"),
+                private="_grant_authority" in request,
             )
 
         job_id = self.job_id_for_attempt(request, attempt_id)
@@ -1743,6 +1746,8 @@ class EvaluatorHttpRunner(Launcher):
                 "error": str(exc),
             }
         except EvaluatorHttpError as exc:
+            if "_grant_authority" in request and exc.request_sent and exc.status_code is None:
+                return {"state": "reconciling", "job_id": job_id}
             return {
                 "execution_backend": self.execution_backend,
                 "host": host,
@@ -1791,6 +1796,7 @@ class EvaluatorHttpRunner(Launcher):
         job_id: str,
         mode: str,
         expected_digest: str | None,
+        private: bool = False,
     ) -> Json:
         try:
             response = self.client.get_evaluation(evaluator_job_id)
@@ -1798,7 +1804,7 @@ class EvaluatorHttpRunner(Launcher):
             now = self._clock()
             with self._lock:
                 first_seen = self._unreachable_since.setdefault(attempt_id, now)
-            if now - first_seen < self.config.unreachable_grace_s:
+            if private or now - first_seen < self.config.unreachable_grace_s:
                 return {
                     "execution_backend": self.execution_backend,
                     "host": host,
@@ -1829,6 +1835,10 @@ class EvaluatorHttpRunner(Launcher):
         except EvaluatorHttpError as exc:
             with self._lock:
                 self._unreachable_since.pop(attempt_id, None)
+            if private:
+                return {
+                    "state": "reconciling", "job_id": job_id, "evaluator_job_id": evaluator_job_id
+                }
             if exc.status_code == 404:
                 return {
                     "execution_backend": self.execution_backend,
@@ -1899,13 +1909,18 @@ class EvaluatorHttpRunner(Launcher):
                 job_id=job_id,
                 mode=mode,
                 expected_digest=expected_digest,
+                private=bool(request and "_grant_authority" in request),
             )
 
         # KernelBot restarted after committing the attempt row but before
         # persisting evaluator_job_id: re-submit with the exact idempotent job_id
         # so evaluator-service returns the already-existing evaluation record.
         if request is not None:
-            return self._submit_attempt_sync(host, attempt_id, request)
+            recovered = self._submit_attempt_sync(host, attempt_id, request)
+            if "_grant_authority" in request and not recovered.get("evaluator_job_id"):
+                # A failed replay cannot establish whether the first request reached the host.
+                return {"state": "reconciling"}
+            return recovered
 
         return {
             "execution_backend": self.execution_backend,
@@ -1941,6 +1956,10 @@ class EvaluatorHttpRunner(Launcher):
             expected_digest = request.get("expected_scoring_contract_sha256")
 
         if evaluator_job_id is None:
+            if request and "_grant_authority" in request:
+                # A lost submission acknowledgement cannot prove cancellation.
+                # Never create a new evaluation to discover a cancellation target.
+                return {"state": "reconciling", "job_id": job_id}
             return {
                 "execution_backend": self.execution_backend,
                 "host": host,
@@ -1968,6 +1987,10 @@ class EvaluatorHttpRunner(Launcher):
                 "error": str(exc),
             }
         except EvaluatorHttpError as exc:
+            if request and "_grant_authority" in request:
+                return {
+                    "state": "reconciling", "job_id": job_id, "evaluator_job_id": evaluator_job_id
+                }
             if exc.status_code == 404:
                 return {
                     "execution_backend": self.execution_backend,
@@ -1985,7 +2008,9 @@ class EvaluatorHttpRunner(Launcher):
             raise
 
         cancel_status = str(cancel_resp.get("status", "cancelled"))
-        if cancel_status in {"completed", "failed"}:
+        if cancel_status in {"completed", "failed"} or (
+            cancel_status == "cancelled" and request and "_grant_authority" in request
+        ):
             # Fetch the authoritative terminal receipt (for example a Watchdog timeout verdict).
             return self._poll_attempt_sync(
                 host,
@@ -1994,6 +2019,7 @@ class EvaluatorHttpRunner(Launcher):
                 job_id=job_id,
                 mode=mode,
                 expected_digest=expected_digest,
+                private=bool(request and "_grant_authority" in request),
             )
         if cancel_status in ACTIVE_EVALUATION_STATUSES or cancel_status == "cancelling":
             return {
