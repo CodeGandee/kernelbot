@@ -193,6 +193,130 @@ def test_fail_closed_invalid_registration_and_changed_policy(fixture):
         run.restart()
 
 
+def test_change_cutoff_preserves_admission_and_inflight_grants(fixture):
+    """Retain historical acceptance while granting queued work under the effective cutoff."""
+    run = _Run(fixture, width=1, budget=3)
+    initial = run.cutoff
+    boards = [run.req.leaderboard]
+    submit = run.send("first")
+    claim = run.scheduler._take()
+    assert claim.submission_id == submit
+    run.scheduler._record(claim, {"state": "running", "acquired_at": run.now})
+    pending = run.send("second", 2)
+    change = {
+        "wave_id": "wave",
+        "revision": 1,
+        "previous_cutoff": initial,
+        "cutoff": initial + 10000,
+    }
+    assert run.scheduler.amend_competition(change, boards) == change
+    assert run.restart().deadline_amendment() == change
+    assert run.restart().amend_competition(change, boards) == change
+    assert run.send("second", 2) == pending
+    assert run.scheduler.capacity("2")["admissions_left"] == 1
+    current = run.scheduler._take()
+    assert current.attempt_id == claim.attempt_id
+    assert current.request["_grant_authority"] == claim.request["_grant_authority"]
+    run.scheduler._record(current, {"state": "failed"})
+    run.cutoff = change["cutoff"]
+    run.now = initial + 30
+    assert run.restart().freeze_drain() is None
+    attempt = run.scheduler._take()
+    assert attempt.submission_id == pending
+    assert attempt.request["deadline"] == initial
+    assert attempt.request["_grant_authority"]["deadline_revision"] == 1
+    assert attempt.request["_grant_authority"]["grant_before_utc"] == run.cutoff
+    with run.db as db:
+        db.cursor.execute(
+            """SELECT EXTRACT(epoch FROM queue_deadline)::double precision FROM leaderboard.gpu_job
+               WHERE submission_id=%s""",
+            (pending,),
+        )
+        assert db.cursor.fetchone()[0] == pytest.approx(
+            run.cutoff + run.settings.worst_case, abs=1e-5
+        )
+        db.cursor.execute(
+            "SELECT EXTRACT(epoch FROM deadline)::double precision "
+            "FROM leaderboard.leaderboard WHERE name=%s",
+            (boards[0],),
+        )
+        assert db.cursor.fetchone()[0] == pytest.approx(run.cutoff, abs=1e-5)
+    run.send("third", 3)
+    shortened = {
+        "wave_id": "wave",
+        "revision": 2,
+        "previous_cutoff": run.cutoff,
+        "cutoff": run.now + 60,
+    }
+    assert run.scheduler.amend_competition(shortened, boards) == shortened
+    run.scheduler._record(attempt, {"state": "deferred"})
+    retry = run.scheduler._take()
+    assert retry.submission_id == pending and retry.attempt_id != attempt.attempt_id
+    assert retry.request["_grant_authority"]["grant_before_utc"] == shortened["cutoff"]
+    run.now = shortened["cutoff"]
+    drain = run.restart().freeze_drain()
+    assert drain["cutoff_utc"] == shortened["cutoff"]
+    assert drain["operation_ids"] == ["second", "third"]
+    run.now -= 30
+    with pytest.raises(ValueError, match="closed"):
+        run.scheduler.amend_competition(
+            dict(change, previous_cutoff=shortened["cutoff"], revision=3), boards
+        )
+    assert run.restart().freeze_drain() == drain
+
+
+def test_cutoff_conflict_and_vanished_board_leave_window_intact(fixture):
+    """Roll back incomplete revisions and reject replay from another wave or an expired cutoff."""
+    run = _Run(fixture)
+    change = {
+        "wave_id": "wave",
+        "revision": 1,
+        "previous_cutoff": run.cutoff,
+        "cutoff": run.cutoff + 2,
+    }
+    boards = [run.req.leaderboard]
+    for invalid in (
+        {"revision": True},
+        {"revision": 2},
+        {"cutoff": run.now},
+        {"previous_cutoff": run.now + 2},
+    ):
+        with pytest.raises(ValueError):
+            run.scheduler.amend_competition({**change, **invalid}, boards)
+    with pytest.raises(ValueError, match="leaderboard"):
+        run.scheduler.amend_competition(change, boards + ["missing-board"])
+    assert run.restart().deadline_amendment() is None
+    assert run.send("one")
+    run.scheduler.amend_competition(change, boards)
+    with pytest.raises(ValueError, match="Stale"):
+        run.scheduler.amend_competition(dict(change, cutoff=run.cutoff + 10), boards)
+    follow = dict(change, revision=2, previous_cutoff=change["cutoff"], cutoff=change["cutoff"] + 1)
+    with pytest.raises(ValueError, match="Stale"):
+        run.scheduler.amend_competition(dict(follow, wave_id="other"), boards)
+    run.now = change["cutoff"]
+    with pytest.raises(ValueError, match="closed"):
+        run.scheduler.amend_competition(follow, boards)
+    assert run.scheduler.deadline_amendment() == change
+
+
+def test_cross_cutoff_during_amendment(fixture, monkeypatch):
+    """Roll back a deadline change that lost the race with expiry."""
+    run = _Run(fixture)
+    change = {
+        "wave_id": "wave",
+        "revision": 1,
+        "previous_cutoff": run.cutoff,
+        "cutoff": run.cutoff + 2,
+    }
+    times = iter((run.now, run.cutoff))
+    monkeypatch.setattr(run.scheduler, "_clock", lambda: next(times))
+    with pytest.raises(ValueError, match="closed during amendment"):
+        run.scheduler.amend_competition(change, [run.req.leaderboard])
+    assert run.restart().deadline_amendment() is None
+    run.now = run.cutoff
+    assert run.restart().freeze_drain()["cutoff_utc"] == run.cutoff
+
+
 def test_fairness_and_control_during_saturation(fixture):
     """Rotate cases then agents, retain FIFO, and never free uncertain physical claims."""
     run = _Run(fixture, width=1, pending=2)

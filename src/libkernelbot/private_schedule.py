@@ -78,6 +78,7 @@ class _Window:
     policy: PrivateSchedule
     cutoff: float | None
     drain: dict | None
+    amendment: dict | None
 
     @classmethod
     def lock(
@@ -93,7 +94,7 @@ class _Window:
                 (scope, Json(asdict(policy)), scope),
             )
         db.cursor.execute(
-            """SELECT cutoff_utc,drain FROM leaderboard.private_gpu_schedule
+            """SELECT cutoff_utc,drain,deadline_amendment FROM leaderboard.private_gpu_schedule
                WHERE scope=%s AND binding=%s FOR UPDATE""",
             (scope, Json(asdict(policy))),
         )
@@ -112,6 +113,56 @@ class _Window:
         db.cursor.execute(
             "UPDATE leaderboard.private_gpu_schedule SET cutoff_utc=%s WHERE scope=%s",
             (cutoff, self.scope),
+        )
+
+    def amend(self, db: Any, change: dict, boards: list[str], now: float) -> None:
+        """Revise the live window under the same scope lock as acceptance and drain."""
+        if set(change) != {"wave_id", "revision", "previous_cutoff", "cutoff"}:
+            raise ValueError("Unexpected deadline fields")
+        cutoff = _timestamp(change["cutoff"])
+        previous = _timestamp(change["previous_cutoff"])
+        revision = change["revision"]
+        wave = change["wave_id"]
+        if (
+            type(revision) is not int
+            or revision < 1
+            or not isinstance(wave, str)
+            or not wave.strip()
+            or not boards
+            or len(boards) != len(set(boards))
+            or cutoff + self.policy.worst_case + self.policy.execution_timeout_seconds
+            >= 253402300800
+        ):
+            raise ValueError("Invalid private deadline amendment")
+        if self.amendment == change and self.cutoff == cutoff:
+            return
+        if (
+            previous != self.cutoff
+            or cutoff == previous
+            or now >= min(previous, cutoff)
+            or self.drain is not None
+            or revision != (self.amendment["revision"] + 1 if self.amendment else 1)
+            or (self.amendment and self.amendment["wave_id"] != wave)
+        ):
+            raise ValueError("Stale or closed authoring window")
+        # Request JSON and attempt grants are evidence of the original decision.
+        # Only the mutable queue horizon follows the new competition cutoff.
+        db.cursor.execute(
+            """UPDATE leaderboard.gpu_job SET queue_deadline=to_timestamp(%s)
+               WHERE scope=%s AND accepted_utc IS NOT NULL AND terminal_utc IS NULL
+                AND request->>'purpose' IN ('submit','profile')""",
+            (cutoff + self.policy.worst_case, self.scope),
+        )
+        db.cursor.execute(
+            "UPDATE leaderboard.leaderboard SET deadline=to_timestamp(%s) WHERE name=ANY(%s)",
+            (cutoff, boards),
+        )
+        if db.cursor.rowcount != len(boards):
+            raise ValueError("Missing registered leaderboard")
+        db.cursor.execute(
+            """UPDATE leaderboard.private_gpu_schedule SET cutoff_utc=%s,deadline_amendment=%s
+               WHERE scope=%s""",
+            (cutoff, Json(change), self.scope),
         )
 
     def capacity(self, db: Any, agent: str) -> dict:
@@ -220,7 +271,9 @@ class _Window:
 
     def authority(self, request: dict, now: float) -> dict:
         """Create a per-attempt handoff without changing the frozen request."""
-        deadline = request["deadline"]
+        deadline = request["deadline"] if request["purpose"] in _SETUP else self.cutoff
+        if deadline is None:
+            raise ValueError("No open competition")
         if request["purpose"] in _SETUP:
             phase, grant, end, drain = "setup", deadline, deadline, None
         elif self.drain is None:
@@ -237,6 +290,9 @@ class _Window:
             phase, grant, end = "drain", drain["grant_before_utc"], drain["execution_end_utc"]
         return {
             "phase": phase,
+            "deadline_revision": self.amendment["revision"]
+            if self.amendment and phase != "setup"
+            else 0,
             "schedule_revision": self.policy.schedule_revision,
             "cutoff_utc": float(deadline),
             "grant_before_utc": float(grant),

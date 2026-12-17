@@ -102,6 +102,38 @@ class DurableGpuScheduler:
             self._lock_window(db).open(db, cutoff_utc)
             db.connection.commit()
 
+    def amend_competition(self, change: dict, boards: list[str]) -> dict:
+        """Commit one trusted deadline revision with the board and waiting jobs.
+
+        Parameters
+        ----------
+        change : dict
+            Wave identity, next revision, previous and replacement UTC cutoff.
+        boards : list[str]
+            Board names resolved from the registered wave by the trusted adapter.
+
+        Returns
+        -------
+        dict
+            The exact amendment, including on replay after a lost response.
+        """
+        with self._session() as db:
+            window = self._lock_window(db)
+            window.amend(db, change, boards, _timestamp(self._clock()))
+            # Recheck after waiting for job and board rows. The scope lock
+            # serializes freeze but never lets an expired wave be reopened.
+            if window.amendment != change and _timestamp(self._clock()) >= min(
+                change["previous_cutoff"], change["cutoff"]
+            ):
+                raise ValueError("Authoring window closed during amendment")
+            db.connection.commit()
+            return dict(change)
+
+    def deadline_amendment(self) -> dict | None:
+        """Read the last committed revision for recovery of the admission journal."""
+        with self._session() as db:
+            return self._lock_window(db).amendment
+
     def freeze_drain(self) -> dict | None:
         """Return the durable cutoff decision or None during preparation and authoring."""
         with self._session() as db:
